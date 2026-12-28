@@ -28,6 +28,14 @@ target_compile_features(taskbar_group_projection PUBLIC cxx_std_20)
 target_link_libraries(taskbar_group_projection PRIVATE nlohmann_json::nlohmann_json)
 
 if(WIN32)
+    target_compile_definitions(taskbar_group_projection PUBLIC
+        _WIN32_WINNT=0x0A00
+        WINVER=0x0A00
+        NOMINMAX
+    )
+    if(MSVC)
+        target_compile_options(taskbar_group_projection PUBLIC /utf-8)
+    endif()
     target_sources(taskbar_group_projection PRIVATE
         src/native/adapter/explorer_probe_win32.cpp
         src/native/settings/settings_file_win32.cpp
