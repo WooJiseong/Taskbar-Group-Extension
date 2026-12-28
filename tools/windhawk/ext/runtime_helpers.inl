@@ -433,3 +433,4 @@ DWORD JumpListWindowThread(HWND window) {
     }
     return thread;
 }
+

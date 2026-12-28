@@ -250,3 +250,4 @@ void Presentation::BuildInteractionController() {
     preview_hovered_group.reset();
     menu_open_group.reset();
 }
+

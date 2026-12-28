@@ -332,3 +332,4 @@ void Presentation::ClearAllSlideTransforms() {
     }
     transformed_natives.clear();
 }
+

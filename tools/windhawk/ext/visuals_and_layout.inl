@@ -1663,3 +1663,4 @@ void Presentation::UpdateGroupIndicators() {
         }
     }
 }
+

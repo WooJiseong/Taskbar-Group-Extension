@@ -1003,3 +1003,4 @@ void Presentation::Restore() {
         OutputDebugStringA("TGExt: native taskbar restored");
     }
 }
+
