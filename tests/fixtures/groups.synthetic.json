@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "revision": "12345678901234567890123456789012",
+  "enabled": true,
+  "interaction": {
+    "clickMode": "timed",
+    "hoverOpenMs": 200,
+    "hoverCloseMs": 350,
+    "timedLockMs": 5000,
+    "animationMs": 150
+  },
+  "labs": { "nestedGroups": false, "groupOverrides": false },
+  "apps": [
+    { "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "합성 앱 A", "appUserModelId": "Synthetic.A" },
+    { "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "합성 앱 B", "appUserModelId": "Synthetic.B" }
+  ],
+  "groups": [
+    {
+      "id": "cccccccccccccccccccccccccccccccc",
+      "name": "합성 그룹",
+      "children": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      "bulkLaunchLocked": false,
+      "bulkCloseLocked": true,
+      "interactionOverride": null
+    },
+    {
+      "id": "dddddddddddddddddddddddddddddddd",
+      "name": "빈 그룹",
+      "children": [],
+      "bulkLaunchLocked": false,
+      "bulkCloseLocked": true,
+      "interactionOverride": null
+    }
+  ],
+  "rootOrder": ["cccccccccccccccccccccccccccccccc", "dddddddddddddddddddddddddddddddd"]
+}
