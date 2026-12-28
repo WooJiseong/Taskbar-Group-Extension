@@ -1,6 +1,7 @@
 #include "layout/group_projection.h"
 #include "settings/settings_mutator.h"
 
+#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <string>
