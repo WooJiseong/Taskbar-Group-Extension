@@ -45,4 +45,4 @@ dotnet run --project src/manager/TaskbarGroup.Manager.csproj -c Release
 | **Gate 1 (`C01–C11`)** | **PASS** | `Test-VM`(`26300.10251`, `0.39`) C++ 단위 6종·C# 설정 테스트·라이브 드래그/멀티 그룹 스위트 + 사용자 수동 확인 완료 (0-그룹 시작, 동등 피어 50% 스위칭, `KeySpline` 네이티브 애니메이션, Jump List `1px` 정렬, `850ms` 드래그 후 호버 유예) |
 | **Gate 2 (`F01–F10`, `S01–S06`)** | **진행 중 (`0.45`)** | `F01` 2×2 합성 앱 아이콘·통합 Fluent `Flyout` 컨텍스트 메뉴(첫 클릭 즉시 응답·인플레이스 그룹 이름 변경 & Notion 2탭 이모지/아이콘 피커 전환·커스텀 이미지·누락 폴백), 재정렬 시 이모지 보존, 드래그 상단 4아이콘 팝업, 펼친 그룹 통합 Fluent 캡슐 트레이·내부 앱 `0.86×` 크기/간격 축소 자동 검증 통과(`0.45` Gate 2 + Gate 1 Drag/Milestone 1A 전 항목 PASS, 실사용 확인 대기). `F02–F10`, `S01–S06`는 `NOT TESTED` |
 | **Gate 3 (독립 배포)** | `NOT TESTED` | Windhawk 비의존 독립 로더 및 설치/롤백/제거 |
-| **Public Repository Gate (`P01–P08`)** | `NOT TESTED` | 첫 공개 Git Push 전 필수 검증 |
+| **Public Repository Gate (`P01–P08`)** | **PASS** | 합성 카나리 11/11 self-test·게시 후보 Git index/history/reflog·allowlist dry-run ZIP·격리 CI dry-run 로그·전체 이력 PII/비밀값 감사 통과 + 사용자 승인 후 `WooJiseong/Taskbar-Group-Extension` 공개 게시 및 첫 GitHub Actions CI(`52285851179`, Windows C++ CMake/CTest + C# .NET 10, 공개 artifact 0건) 통과 |
