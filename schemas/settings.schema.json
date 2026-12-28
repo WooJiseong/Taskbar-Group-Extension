@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Taskbar Group Extension settings (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "revision", "enabled", "interaction", "labs", "apps", "groups", "rootOrder"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "revision": { "$ref": "#/$defs/id" },
+    "enabled": { "type": "boolean" },
+    "interaction": { "$ref": "#/$defs/interaction" },
+    "labs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nestedGroups", "groupOverrides"],
+      "properties": {
+        "nestedGroups": { "type": "boolean" },
+        "groupOverrides": { "type": "boolean" }
+      }
+    },
+    "apps": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "$ref": "#/$defs/app" }
+    },
+    "groups": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "$ref": "#/$defs/group" }
+    },
+    "rootOrder": { "$ref": "#/$defs/children" }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[0-9a-f]{32}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f][^\\u0000-\\u001f\\u007f]*$" },
+    "children": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "interaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clickMode", "hoverOpenMs", "hoverCloseMs", "timedLockMs", "animationMs"],
+      "properties": {
+        "clickMode": { "enum": ["timed", "toggle"] },
+        "hoverOpenMs": { "type": "integer", "minimum": 0, "maximum": 5000 },
+        "hoverCloseMs": { "type": "integer", "minimum": 0, "maximum": 5000 },
+        "timedLockMs": { "type": "integer", "minimum": 0, "maximum": 60000 },
+        "animationMs": { "type": "integer", "minimum": 0, "maximum": 2000 }
+      }
+    },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "appUserModelId"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/name" },
+        "appUserModelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$" }
+      }
+    },
+    "groupIcon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["composite", "solid", "glyph", "emoji", "image"] },
+        "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "glyph": { "type": "string", "minLength": 1, "maxLength": 24, "pattern": "^[a-z0-9_-]+$" },
+        "emoji": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "imageFile": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" }
+      }
+    },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "children", "bulkLaunchLocked", "bulkCloseLocked", "interactionOverride"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "$ref": "#/$defs/name" },
+        "children": { "$ref": "#/$defs/children" },
+        "bulkLaunchLocked": { "type": "boolean" },
+        "bulkCloseLocked": { "type": "boolean" },
+        "interactionOverride": {
+          "anyOf": [{ "$ref": "#/$defs/interaction" }, { "type": "null" }]
+        },
+        "icon": {
+          "anyOf": [{ "$ref": "#/$defs/groupIcon" }, { "type": "null" }]
+        }
+      }
+    }
+  }
+}

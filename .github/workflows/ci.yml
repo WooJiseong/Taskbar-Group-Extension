@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: Native C++ Unit Tests (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: pwsh
+        run: cmake -S . -B build -A x64
+
+      - name: Build native core and tests
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Run CTest (synthetic fixtures only)
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  managed-tests:
+    name: Managed C# Settings Tests (.NET 10)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run managed settings tests (synthetic fixtures only)
+        shell: pwsh
+        run: dotnet run --project tests/managed/TaskbarGroup.Settings.Tests.csproj -c Release
