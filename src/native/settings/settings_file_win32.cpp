@@ -115,7 +115,7 @@ std::optional<SettingsSnapshot> WriteCurrentUserSettings(
     const auto current_path = settings_dir + L"\\settings.json";
     const auto backup_path = recovery_dir + L"\\last-known-good.json";
     const DWORD attrs = GetFileAttributesW(current_path.c_str());
-    const bool exists = attrs != INVALID_HANDLE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    const bool exists = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
     if (exists) {
         const auto current = ReadSettingsAtPath(current_path);
         if (!current || current->revision != expected_revision) {
