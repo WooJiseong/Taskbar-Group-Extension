@@ -299,7 +299,7 @@ std::optional<SettingsSnapshot> RemoveApp(
         return std::nullopt;
     }
     auto next = snapshot;
-    const auto app_it = std::ranges::find(next.apps, app_id, &ConfiguredGroup::id);
+    const auto app_it = std::ranges::find(next.apps, app_id, &ConfiguredApp::id);
     if (app_it == next.apps.end()) {
         return std::nullopt;
     }
