@@ -15,8 +15,13 @@ struct GroupVisual {
     FontIcon glyph_icon{nullptr};
     TextBlock emoji_text{nullptr};
     Border indicator{nullptr};
+    Border badge_dot{nullptr};
+    Button scroll_left_btn{nullptr};
+    Button scroll_right_btn{nullptr};
     event_token click_token{};
     event_token context_token{};
+    event_token scroll_left_token{};
+    event_token scroll_right_token{};
     IInspectable enter_handler{nullptr};
     bool enter_registered{};
     GroupPresentation last_presentation{};
@@ -59,6 +64,8 @@ struct Presentation {
     Size stock_size{};
     PlannedStripLayout current_layout;
     std::set<std::string> expanded_set;
+    std::vector<std::string> expand_order;
+    std::map<std::string, std::size_t> group_scroll_offsets;
 
     std::map<std::string, GroupVisual> group_visuals;
     std::map<std::string, DormantVisual> dormant_visuals;
@@ -83,10 +90,12 @@ struct Presentation {
     IInspectable pointer_exit_handler{nullptr};
     IInspectable pointer_press_handler{nullptr};
     IInspectable pointer_release_handler{nullptr};
+    IInspectable wheel_handler{nullptr};
     IInspectable context_handler{nullptr};
     bool context_registered{};
     bool pointer_press_registered{};
     bool pointer_release_registered{};
+    bool wheel_registered{};
     std::array<bool, 3> pointer_registered{};
 
     // VSync-locked quartic ease-out horizontal slide engine (0% idle CPU).
@@ -160,7 +169,11 @@ struct Presentation {
     void ScheduleRefresh();
     void RefreshStock();
     void ScheduleStateSync();
+    std::vector<AppRuntimeState> CollectAppRuntimeStates() const;
     void UpdateGroupIndicators();
+    void ExecuteGroupBulkAction(const std::string& group_id, BulkAction action);
+    void ScrollExpandedGroup(const std::string& group_id, int delta);
+    void HandlePointerWheel(const PointerRoutedEventArgs& args);
     std::vector<DragTargetSlot> BuildDragSlots() const;
     bool IsDarkTaskbar() const;
     void StyleTaskbarButton(const Button& btn, bool active_tint = false) const;
@@ -250,4 +263,3 @@ void Presentation::BuildInteractionController() {
     preview_hovered_group.reset();
     menu_open_group.reset();
 }
-

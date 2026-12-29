@@ -625,6 +625,10 @@ std::optional<std::string> Presentation::HitTestGroup(Point point, bool& hit_liv
         if (Contains(g.bounds, point)) {
             return g.group_id;
         }
+        if (g.overflowed &&
+            (Contains(g.scroll_left_bounds, point) || Contains(g.scroll_right_bounds, point))) {
+            return g.group_id;
+        }
         for (const auto& member_rect : g.member_bounds) {
             if (Contains(member_rect, point)) {
                 // Distinguish live native members from dormant launch buttons for preview retention.
@@ -825,6 +829,29 @@ void Presentation::StopJumpListWatch() {
     jump_list_group.reset();
 }
 
+void Presentation::HandlePointerWheel(const PointerRoutedEventArgs& args) {
+    if (!running || restoring || pending_restore || drag_controller.Active()) {
+        return;
+    }
+    const auto pt_info = args.GetCurrentPoint(repeater);
+    const int wheel_delta = pt_info.Properties().MouseWheelDelta();
+    if (wheel_delta == 0) {
+        return;
+    }
+    bool hit_live = false;
+    const auto gid = HitTestGroup(pt_info.Position(), hit_live);
+    if (!gid) {
+        return;
+    }
+    for (const auto& g : current_layout.groups) {
+        if (g.group_id == *gid && g.overflowed) {
+            args.Handled(true);
+            ScrollExpandedGroup(*gid, wheel_delta < 0 ? +1 : -1);
+            return;
+        }
+    }
+}
+
 void Presentation::Update() {
     if (!running || restoring || pending_restore || !interaction || drag_tracking || drag_controller.Active()) {
         return;
@@ -843,6 +870,16 @@ void Presentation::Update() {
         }
     }
     if (next_expanded != expanded_set) {
+        // Track expansion recency for F05 overflow auto-collapse priority.
+        for (const auto& gid : next_expanded) {
+            if (!expanded_set.contains(gid)) {
+                std::erase(expand_order, gid);
+                expand_order.push_back(gid);
+            }
+        }
+        std::erase_if(expand_order, [&](const std::string& gid) {
+            return !next_expanded.contains(gid);
+        });
         expanded_set = std::move(next_expanded);
         if (preview_hovered_group && !expanded_set.contains(*preview_hovered_group)) {
             preview_hovered_group.reset();
@@ -850,6 +887,7 @@ void Presentation::Update() {
         if (!ReplanAndApply(true)) {
             return;
         }
+        UpdateGroupIndicators();
     }
 
     const auto deadline = jump_list_pending ? jump_list_pending : interaction->NextDeadline();
@@ -949,6 +987,11 @@ void Presentation::Restore() {
         pointer_release_registered = false;
     }
     pointer_release_handler = nullptr;
+    if (wheel_registered) {
+        frame.RemoveHandler(UIElement::PointerWheelChangedEvent(), wheel_handler);
+        wheel_registered = false;
+    }
+    wheel_handler = nullptr;
     if (stability_timer) {
         stability_timer.Stop();
         if (stability_tick) {
@@ -1003,4 +1046,3 @@ void Presentation::Restore() {
         OutputDebugStringA("TGExt: native taskbar restored");
     }
 }
-
