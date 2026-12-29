@@ -146,6 +146,16 @@ void Presentation::ClearVisuals() {
                 children.RemoveAt(index);
             }
         }
+        if (gv.scroll_left_btn) {
+            if (gv.scroll_left_token) { gv.scroll_left_btn.Click(gv.scroll_left_token); }
+            std::uint32_t index{};
+            if (children.IndexOf(gv.scroll_left_btn, index)) { children.RemoveAt(index); }
+        }
+        if (gv.scroll_right_btn) {
+            if (gv.scroll_right_token) { gv.scroll_right_btn.Click(gv.scroll_right_token); }
+            std::uint32_t index{};
+            if (children.IndexOf(gv.scroll_right_btn, index)) { children.RemoveAt(index); }
+        }
     }
     group_visuals.clear();
 
@@ -239,6 +249,16 @@ void Presentation::SyncGroupVisuals() {
                 children.RemoveAt(idx);
             }
         }
+        if (gv.scroll_left_btn) {
+            if (gv.scroll_left_token) { gv.scroll_left_btn.Click(gv.scroll_left_token); }
+            std::uint32_t idx{};
+            if (children && children.IndexOf(gv.scroll_left_btn, idx)) { children.RemoveAt(idx); }
+        }
+        if (gv.scroll_right_btn) {
+            if (gv.scroll_right_token) { gv.scroll_right_btn.Click(gv.scroll_right_token); }
+            std::uint32_t idx{};
+            if (children && children.IndexOf(gv.scroll_right_btn, idx)) { children.RemoveAt(idx); }
+        }
         it = group_visuals.erase(it);
     }
 
@@ -318,6 +338,55 @@ void Presentation::SyncGroupVisuals() {
         gv.indicator.Visibility(Visibility::Collapsed);
         content_grid.Children().Append(gv.indicator);
 
+        // F02: Small top-right notification/attention dot (NO summed count on group icon).
+        gv.badge_dot = Border();
+        AutomationProperties::SetAutomationId(gv.badge_dot, L"TaskbarGroupBadgeDot:" + Utf8ToWide(group.id));
+        gv.badge_dot.Width(8);
+        gv.badge_dot.Height(8);
+        gv.badge_dot.CornerRadius({4, 4, 4, 4});
+        gv.badge_dot.BorderThickness({1, 1, 1, 1});
+        gv.badge_dot.HorizontalAlignment(HorizontalAlignment::Right);
+        gv.badge_dot.VerticalAlignment(VerticalAlignment::Top);
+        gv.badge_dot.Margin({0, 5, 5, 0});
+        gv.badge_dot.IsHitTestVisible(false);
+        gv.badge_dot.Visibility(Visibility::Collapsed);
+        content_grid.Children().Append(gv.badge_dot);
+
+        // F05: Compact left/right group-internal scroll buttons (shown only on taskbar width overflow).
+        const auto make_scroll_btn = [&](PCWSTR auto_id, PCWSTR glyph, int delta) {
+            Button sb;
+            AutomationProperties::SetAutomationId(sb, auto_id);
+            sb.Width(kExpandedScrollButtonWidth);
+            sb.Height(28);
+            sb.MinWidth(0);
+            sb.MinHeight(0);
+            sb.Padding({0, 0, 0, 0});
+            sb.CornerRadius({4, 4, 4, 4});
+            sb.BorderThickness({0, 0, 0, 0});
+            sb.Background(SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(0x00, 0, 0, 0)));
+            sb.HorizontalAlignment(HorizontalAlignment::Left);
+            sb.VerticalAlignment(VerticalAlignment::Top);
+            sb.Visibility(Visibility::Collapsed);
+            Canvas::SetZIndex(sb, 2);
+            FontIcon fi;
+            fi.FontFamily(FontFamily(L"Segoe Fluent Icons"));
+            fi.Glyph(glyph);
+            fi.FontSize(10.0);
+            sb.Content(fi);
+            return sb;
+        };
+        const std::string gid_scroll = group.id;
+        gv.scroll_left_btn = make_scroll_btn(
+            (L"TaskbarGroupScrollLeft:" + Utf8ToWide(group.id)).c_str(), L"\uE76B", -1);
+        gv.scroll_left_token = gv.scroll_left_btn.Click([this, gid_scroll](const auto&, const auto&) {
+            ScrollExpandedGroup(gid_scroll, -1);
+        });
+        gv.scroll_right_btn = make_scroll_btn(
+            (L"TaskbarGroupScrollRight:" + Utf8ToWide(group.id)).c_str(), L"\uE76C", +1);
+        gv.scroll_right_token = gv.scroll_right_btn.Click([this, gid_scroll](const auto&, const auto&) {
+            ScrollExpandedGroup(gid_scroll, +1);
+        });
+
         StyleTaskbarButton(gv.button, false);
         gv.button.Content(content_grid);
         gv.button.HorizontalAlignment(HorizontalAlignment::Left);
@@ -376,6 +445,8 @@ void Presentation::SyncGroupVisuals() {
             frame.Children().Append(gv.tray_divider);
         }
         frame.Children().Append(gv.button);
+        frame.Children().Append(gv.scroll_left_btn);
+        frame.Children().Append(gv.scroll_right_btn);
         group_visuals.emplace(group.id, std::move(gv));
     }
 
@@ -908,6 +979,102 @@ void Presentation::ShowGroupMenuFlyout(const std::string& group_id) {
     });
     menu.Children().Append(icon_btn);
 
+    Border sep_bulk;
+    sep_bulk.Height(1);
+    sep_bulk.Margin({6, 3, 6, 3});
+    sep_bulk.Background(SolidColorBrush(dark
+        ? winrt::Windows::UI::ColorHelper::FromArgb(0x22, 0xFF, 0xFF, 0xFF)
+        : winrt::Windows::UI::ColorHelper::FromArgb(0x1E, 0x00, 0x00, 0x00)));
+    menu.Children().Append(sep_bulk);
+
+    // F03/F04: Bulk Launch (default unlocked) & Bulk Close (default locked) with separated lock toggle buttons!
+    auto make_bulk_row = [&](PCWSTR action_id, PCWSTR lock_id, PCWSTR action_glyph, const std::wstring& label,
+                             bool initial_locked, BulkAction action_kind) {
+        Grid row_grid;
+        ColumnDefinition c_act;
+        c_act.Width(GridLengthHelper::FromValueAndType(1.0, GridUnitType::Star));
+        ColumnDefinition c_lock;
+        c_lock.Width(GridLengthHelper::Auto());
+        row_grid.ColumnDefinitions().Append(c_act);
+        row_grid.ColumnDefinitions().Append(c_lock);
+
+        auto locked_state = std::make_shared<bool>(initial_locked);
+
+        Button act_btn = make_row(action_id, action_glyph, label, false, nullptr);
+        act_btn.MinWidth(132);
+        Button lock_btn;
+        AutomationProperties::SetAutomationId(lock_btn, lock_id);
+        lock_btn.Width(32);
+        lock_btn.Height(32);
+        lock_btn.MinWidth(0);
+        lock_btn.MinHeight(0);
+        lock_btn.Padding({0, 0, 0, 0});
+        lock_btn.CornerRadius({4, 4, 4, 4});
+        lock_btn.Background(transparent);
+        lock_btn.BorderThickness({0, 0, 0, 0});
+
+        FontIcon lock_icon;
+        lock_icon.FontFamily(FontFamily(L"Segoe Fluent Icons"));
+        lock_icon.FontSize(13.0);
+        lock_btn.Content(lock_icon);
+
+        const auto refresh_lock_ui = [=]() {
+            const bool is_locked = *locked_state;
+            lock_icon.Glyph(is_locked ? L"\uE72E" : L"\uE785");  // Lock / Unlock
+            lock_icon.Foreground(SolidColorBrush(is_locked
+                ? (dark ? winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xFF, 0xB9, 0x00)
+                        : winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xB3, 0x62, 0x00))
+                : (dark ? winrt::Windows::UI::ColorHelper::FromArgb(0xAA, 0xFF, 0xFF, 0xFF)
+                        : winrt::Windows::UI::ColorHelper::FromArgb(0x99, 0x00, 0x00, 0x00))));
+            act_btn.Opacity(is_locked ? 0.48 : 1.0);
+            AutomationProperties::SetItemStatus(lock_btn, is_locked ? L"Locked" : L"Unlocked");
+            ToolTipService::SetToolTip(lock_btn, box_value(is_locked
+                ? L"\uc7a0\uae08 \ud574\uc81c (\ub3d9\uc791 \uc2e4\ud589 \uc548 \ud568)"
+                : L"\uc7a0\uadf8\uae30 (\ub3d9\uc791 \uc2e4\ud589 \uc548 \ud568)"));
+        };
+        refresh_lock_ui();
+
+        act_btn.Click([this, gid = group_id, flyout, locked_state, action_kind](const auto&, const auto&) {
+            if (*locked_state || !running || restoring || pending_restore) {
+                return;  // Locked: strictly no-op (F03)
+            }
+            try { flyout.Hide(); } catch (...) {}
+            ExecuteGroupBulkAction(gid, action_kind);
+        });
+        lock_btn.Click([gid = group_id, locked_state, action_kind, refresh_lock_ui](const auto&, const auto&) {
+            *locked_state = !(*locked_state);
+            refresh_lock_ui();
+            // Strictly toggle & persist lock without executing launch/close (F03).
+            if (action_kind == BulkAction::launch) {
+                SubmitGroupBulkLockMutation(gid, *locked_state, std::nullopt);
+            } else {
+                SubmitGroupBulkLockMutation(gid, std::nullopt, *locked_state);
+            }
+        });
+
+        Grid::SetColumn(act_btn, 0);
+        Grid::SetColumn(lock_btn, 1);
+        row_grid.Children().Append(act_btn);
+        row_grid.Children().Append(lock_btn);
+        return row_grid;
+    };
+
+    menu.Children().Append(make_bulk_row(
+        L"TaskbarGroupMenuBulkLaunch",
+        L"TaskbarGroupMenuBulkLaunchLock",
+        L"\uE768",  // Play
+        L"\ubaa8\ub450 \uc2e4\ud589",
+        g_it->bulk_launch_locked,
+        BulkAction::launch));
+
+    menu.Children().Append(make_bulk_row(
+        L"TaskbarGroupMenuBulkClose",
+        L"TaskbarGroupMenuBulkCloseLock",
+        L"\uE711",  // Cancel/Close
+        L"\ubaa8\ub450 \uc885\ub8cc",
+        g_it->bulk_close_locked,
+        BulkAction::close));
+
     Border sep;
     sep.Height(1);
     sep.Margin({6, 3, 6, 3});
@@ -939,6 +1106,26 @@ void Presentation::ShowGroupMenuFlyout(const std::string& group_id) {
         SubmitSettingsMutation(PendingMutation::Kind::ungroup, gid);
     });
     menu.Children().Append(ungroup_btn);
+
+    Border sep_settings;
+    sep_settings.Height(1);
+    sep_settings.Margin({6, 3, 6, 3});
+    sep_settings.Background(SolidColorBrush(dark
+        ? winrt::Windows::UI::ColorHelper::FromArgb(0x22, 0xFF, 0xFF, 0xFF)
+        : winrt::Windows::UI::ColorHelper::FromArgb(0x1E, 0x00, 0x00, 0x00)));
+    menu.Children().Append(sep_settings);
+
+    Button settings_btn = make_row(
+        L"TaskbarGroupMenuSettings",
+        L"\uE713",  // Settings gear
+        L"\uc124\uc815",
+        false,
+        nullptr);
+    settings_btn.Click([flyout](const auto&, const auto&) {
+        try { flyout.Hide(); } catch (...) {}
+        LaunchManagerApp();
+    });
+    menu.Children().Append(settings_btn);
 
     flyout.Opened([this, gid = group_id](const auto&, const auto&) {
         if (!running || restoring || pending_restore || !interaction) return;
@@ -1142,13 +1329,57 @@ std::vector<std::string_view> Presentation::CurrentExpandedViews() const {
 
 bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
     const auto input = BuildPlannerInput();
-    auto plan = PlanMultiGroupStrip(settings, input, CurrentExpandedViews(), stock_size.Width, stock_size.Height);
+    auto build_scroll_views = [&]() {
+        std::map<std::string_view, std::size_t> views;
+        for (const auto& [k, v] : group_scroll_offsets) {
+            views.emplace(k, v);
+        }
+        return views;
+    };
+    auto plan = PlanMultiGroupStrip(
+        settings, input, CurrentExpandedViews(), stock_size.Width, stock_size.Height, build_scroll_views());
+    // F05: If multiple groups are expanded and exceed strip width, auto-collapse older/other
+    // expanded groups first (preferring hover groups before locked groups) to free space!
+    while (!plan && expanded_set.size() > 1) {
+        std::string victim;
+        for (const auto& gid : expand_order) {
+            if (expanded_set.contains(gid) && interaction && interaction->State(gid) == ExpansionState::hover) {
+                victim = gid;
+                break;
+            }
+        }
+        if (victim.empty()) {
+            for (const auto& gid : expand_order) {
+                if (expanded_set.contains(gid)) {
+                    victim = gid;
+                    break;
+                }
+            }
+        }
+        if (victim.empty()) {
+            victim = *expanded_set.begin();
+        }
+        if (interaction) {
+            interaction->Collapse(victim);
+        }
+        expanded_set.erase(victim);
+        std::erase(expand_order, victim);
+        plan = PlanMultiGroupStrip(
+            settings, input, CurrentExpandedViews(), stock_size.Width, stock_size.Height, build_scroll_views());
+    }
     if (!plan) {
         if (allow_fallback_restore) {
             OutputDebugStringA("TGExt: strip layout plan unavailable; restoring native taskbar");
             QueueRestore(*this);
         }
         return false;
+    }
+    for (const auto& g : plan->groups) {
+        if (g.overflowed) {
+            group_scroll_offsets[g.group_id] = g.scroll_offset;
+        } else {
+            group_scroll_offsets.erase(g.group_id);
+        }
     }
 
     // Capture true current visual X (resting X + any active slide/drag TranslateTransform)
@@ -1457,6 +1688,9 @@ void Presentation::PositionOverlays() {
                     for (const auto& mb : g.member_bounds) {
                         right_edge = std::max(right_edge, mb.x + mb.width);
                     }
+                    if (g.overflowed && g.scroll_right_bounds.width > 0) {
+                        right_edge = std::max(right_edge, g.scroll_right_bounds.x + g.scroll_right_bounds.width);
+                    }
                     const StripRect tray_rect{
                         g.bounds.x - 1.0f,
                         g.bounds.y + 2.0f,
@@ -1484,6 +1718,29 @@ void Presentation::PositionOverlays() {
                     gv.tray.Visibility(Visibility::Collapsed);
                     gv.tray_divider.Visibility(Visibility::Collapsed);
                     StyleTaskbarButton(gv.button, gv.last_presentation.activity == Activity::active);
+                }
+            }
+            // F05: Position and show/hide group-internal scroll buttons when overflowed.
+            const auto scroll_fg = SolidColorBrush(dark
+                ? winrt::Windows::UI::ColorHelper::FromArgb(0xEE, 0xFF, 0xFF, 0xFF)
+                : winrt::Windows::UI::ColorHelper::FromArgb(0xDD, 0x10, 0x1E, 0x36));
+            if (gv.scroll_left_btn && gv.scroll_right_btn) {
+                if (show_tray && g.overflowed && g.scroll_left_bounds.width > 0 && g.scroll_right_bounds.width > 0) {
+                    const float btn_y = g.bounds.y + (g.bounds.height - 28.0f) * 0.5f;
+                    place(gv.scroll_left_btn, {g.scroll_left_bounds.x, btn_y, kExpandedScrollButtonWidth, 28.0f});
+                    place(gv.scroll_right_btn, {g.scroll_right_bounds.x, btn_y, kExpandedScrollButtonWidth, 28.0f});
+                    gv.scroll_left_btn.Foreground(scroll_fg);
+                    gv.scroll_right_btn.Foreground(scroll_fg);
+                    gv.scroll_left_btn.IsEnabled(g.scroll_offset > 0);
+                    gv.scroll_left_btn.Opacity(g.scroll_offset > 0 ? 1.0 : 0.35);
+                    const bool can_right = (g.scroll_offset + g.visible_members) < g.total_members;
+                    gv.scroll_right_btn.IsEnabled(can_right);
+                    gv.scroll_right_btn.Opacity(can_right ? 1.0 : 0.35);
+                    gv.scroll_left_btn.Visibility(Visibility::Visible);
+                    gv.scroll_right_btn.Visibility(Visibility::Visible);
+                } else {
+                    gv.scroll_left_btn.Visibility(Visibility::Collapsed);
+                    gv.scroll_right_btn.Visibility(Visibility::Collapsed);
                 }
             }
         }
@@ -1561,22 +1818,40 @@ void Presentation::ScheduleStateSync() {
     }
 }
 
-void Presentation::UpdateGroupIndicators() {
-    if (state_timer) {
-        state_timer.Stop();
-    }
-    if (!running || restoring || pending_restore) {
-        return;
-    }
+std::vector<AppRuntimeState> Presentation::CollectAppRuntimeStates() const {
     const auto view = repeater.ItemsSourceView();
     if (!view || view.Count() > 64) {
-        return;
+        return {};
     }
 
     struct ObservedState {
         bool running{};
         bool active{};
+        bool attention{};
+        bool badge{};
     };
+    auto has_visible_badge_child = [](auto&& self, const DependencyObject& node, int depth) -> bool {
+        if (!node || depth > 5) return false;
+        const int count = VisualTreeHelper::GetChildrenCount(node);
+        for (int i = 0; i < count; ++i) {
+            const auto child = VisualTreeHelper::GetChild(node, i);
+            if (const auto fe = child.try_as<FrameworkElement>()) {
+                const auto name = fe.Name();
+                const std::wstring_view nv(name);
+                if (nv.find(L"Badge") != std::wstring_view::npos &&
+                    fe.Visibility() == Visibility::Visible &&
+                    fe.Opacity() > 0.05 &&
+                    fe.ActualWidth() > 0.5 && fe.ActualHeight() > 0.5) {
+                    return true;
+                }
+            }
+            if (self(self, child, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     std::map<std::string, ObservedState> by_aumid;
     for (int index = 0; index < view.Count(); ++index) {
         const auto element = repeater.TryGetElement(index);
@@ -1585,9 +1860,10 @@ void Presentation::UpdateGroupIndicators() {
             continue;
         }
         ObservedState observed{};
-        if (VisualTreeHelper::GetChildrenCount(element) > 0) {
-            if (const auto root = VisualTreeHelper::GetChild(element, 0).try_as<FrameworkElement>()) {
-                const auto groups = VisualStateManager::GetVisualStateGroups(root);
+        auto scan_visual_states = [&](auto&& self, const DependencyObject& node, int depth) -> void {
+            if (!node || depth > 2) return;
+            if (const auto fe = node.try_as<FrameworkElement>()) {
+                const auto groups = VisualStateManager::GetVisualStateGroups(fe);
                 for (std::uint32_t g_idx = 0; g_idx < groups.Size(); ++g_idx) {
                     const auto vg = groups.GetAt(g_idx);
                     const auto cur = vg.CurrentState();
@@ -1596,8 +1872,9 @@ void Presentation::UpdateGroupIndicators() {
                     }
                     const auto vg_name = vg.Name();
                     const auto st_name = cur.Name();
+                    const std::wstring_view gn(vg_name);
                     const std::wstring_view sv(st_name);
-                    if (vg_name == L"RunningIndicatorStates") {
+                    if (gn == L"RunningIndicatorStates") {
                         if (sv == L"NoRunningIndicator") {
                             observed.running = false;
                             observed.active = false;
@@ -1607,14 +1884,53 @@ void Presentation::UpdateGroupIndicators() {
                         } else {
                             observed.running = true;
                         }
-                    } else if (vg_name == L"CommonStates" && sv.starts_with(L"Active")) {
+                    } else if (gn == L"CommonStates" && sv.starts_with(L"Active")) {
                         observed.running = true;
                         observed.active = true;
                     }
+                    // F02: Native Windows 11 RequestingAttention / TaskNeedsAttention / ShowFlashing & Badge detection.
+                    const bool is_inactive_state =
+                        sv == L"None" || sv == L"Normal" || sv == L"Hidden" || sv == L"Collapsed" ||
+                        sv.starts_with(L"No") || sv.starts_with(L"Not") || sv.starts_with(L"Hide");
+                    if (!is_inactive_state &&
+                        (gn.find(L"Attention") != std::wstring_view::npos ||
+                         sv.find(L"Attention") != std::wstring_view::npos ||
+                         sv.find(L"Flash") != std::wstring_view::npos)) {
+                        observed.attention = true;
+                    }
+                    if (!is_inactive_state && gn.find(L"Badge") != std::wstring_view::npos) {
+                        observed.badge = true;
+                    }
                 }
+            }
+            if (depth < 2) {
+                const int count = VisualTreeHelper::GetChildrenCount(node);
+                for (int i = 0; i < count; ++i) {
+                    self(self, VisualTreeHelper::GetChild(node, i), depth + 1);
+                }
+            }
+        };
+        if (VisualTreeHelper::GetChildrenCount(element) > 0) {
+            const auto root = VisualTreeHelper::GetChild(element, 0);
+            scan_visual_states(scan_visual_states, root, 0);
+            if (!observed.badge && has_visible_badge_child(has_visible_badge_child, root, 0)) {
+                observed.badge = true;
             }
         }
         by_aumid[app_key] = observed;
+    }
+
+    std::vector<std::wstring> live_flashing_aumids;
+    {
+        const std::scoped_lock alock(attention_lock);
+        for (auto it = flashing_windows.begin(); it != flashing_windows.end(); ) {
+            if (!IsWindow(it->first)) {
+                it = flashing_windows.erase(it);
+                continue;
+            }
+            live_flashing_aumids.push_back(it->second);
+            ++it;
+        }
     }
 
     std::vector<AppRuntimeState> app_states;
@@ -1624,7 +1940,77 @@ void Presentation::UpdateGroupIndicators() {
         if (const auto it = by_aumid.find(app.app_user_model_id); it != by_aumid.end()) {
             obs = it->second;
         }
-        app_states.push_back({app.id, obs.running, obs.active, false, false});
+        if (!obs.attention && !obs.active && !live_flashing_aumids.empty()) {
+            const auto target_w = Utf8ToWide(app.app_user_model_id);
+            for (const auto& fa : live_flashing_aumids) {
+                if (MatchesAumidOrExeWide(fa, target_w)) {
+                    obs.attention = true;
+                    obs.running = true;
+                    break;
+                }
+            }
+        }
+        app_states.push_back({app.id, obs.running, obs.active, obs.attention, obs.badge});
+    }
+    return app_states;
+}
+
+void Presentation::ExecuteGroupBulkAction(const std::string& group_id, BulkAction action) {
+    if (!running || restoring || pending_restore) {
+        return;
+    }
+    const auto g_it = std::ranges::find(settings.groups, group_id, &ConfiguredGroup::id);
+    if (g_it == settings.groups.end()) {
+        return;
+    }
+    const auto app_states = CollectAppRuntimeStates();
+    const auto targets = PlanBulkAction(settings, *g_it, app_states, action);
+    if (targets.empty()) {
+        OutputDebugStringA(action == BulkAction::launch
+            ? "TGExt: bulk launch had 0 eligible targets (locked or all running)"
+            : "TGExt: bulk close had 0 eligible targets (locked or none running)");
+        return;
+    }
+    for (const auto& app_id : targets) {
+        const auto a_it = std::ranges::find(settings.apps, app_id, &ConfiguredApp::id);
+        if (a_it == settings.apps.end() || a_it->app_user_model_id.empty()) {
+            continue;
+        }
+        if (action == BulkAction::launch) {
+            LaunchAppByAumid(a_it->app_user_model_id);
+        } else {
+            GracefulCloseAppByAumid(a_it->app_user_model_id);
+        }
+    }
+    OutputDebugStringA(action == BulkAction::launch
+        ? "TGExt: executed bulk launch for unlocked group"
+        : "TGExt: sent graceful WM_CLOSE for unlocked group");
+}
+
+void Presentation::ScrollExpandedGroup(const std::string& group_id, int delta) {
+    if (!running || restoring || pending_restore || !expanded_set.contains(group_id) || delta == 0) {
+        return;
+    }
+    std::size_t cur = group_scroll_offsets.contains(group_id) ? group_scroll_offsets[group_id] : 0;
+    if (delta < 0) {
+        cur = cur > 0 ? cur - 1 : 0;
+    } else {
+        ++cur;
+    }
+    group_scroll_offsets[group_id] = cur;
+    ReplanAndApply(false, true);
+}
+
+void Presentation::UpdateGroupIndicators() {
+    if (state_timer) {
+        state_timer.Stop();
+    }
+    if (!running || restoring || pending_restore) {
+        return;
+    }
+    const auto app_states = CollectAppRuntimeStates();
+    if (app_states.empty() && !settings.apps.empty()) {
+        return;
     }
 
     for (const auto& group : settings.groups) {
@@ -1634,12 +2020,34 @@ void Presentation::UpdateGroupIndicators() {
         }
         const auto summary = SummarizeGroup(settings, group, app_states);
         auto& gv = it->second;
-        if (summary == gv.last_presentation) {
+        const bool is_expanded = expanded_set.contains(group.id);
+        const bool dark = IsDarkTaskbar();
+        const bool tray_visible = gv.tray && gv.tray.Visibility() == Visibility::Visible;
+
+        // Always sync F02 badge dot visibility when expansion state changes (dot shown when collapsed).
+        if (gv.badge_dot) {
+            const bool show_dot = !is_expanded && (summary.attention || summary.badge);
+            if (show_dot) {
+                gv.badge_dot.Background(SolidColorBrush(summary.attention
+                    ? (dark ? winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xFF, 0x6B, 0x6B)
+                            : winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xE8, 0x11, 0x23))
+                    : (dark ? winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0x60, 0xCD, 0xFF)
+                            : winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0x00, 0x78, 0xD4))));
+                gv.badge_dot.BorderBrush(SolidColorBrush(dark
+                    ? winrt::Windows::UI::ColorHelper::FromArgb(0xE0, 0x1F, 0x1F, 0x1F)
+                    : winrt::Windows::UI::ColorHelper::FromArgb(0xF0, 0xF3, 0xF3, 0xF3)));
+                gv.badge_dot.Visibility(Visibility::Visible);
+            } else {
+                gv.badge_dot.Visibility(Visibility::Collapsed);
+            }
+        }
+        AutomationProperties::SetHelpText(gv.button,
+            summary.attention ? L"Attention" : (summary.badge ? L"Badge" : L""));
+
+        if (summary == gv.last_presentation && !summary.attention) {
             continue;
         }
         gv.last_presentation = summary;
-        const bool dark = IsDarkTaskbar();
-        const bool tray_visible = gv.tray && gv.tray.Visibility() == Visibility::Visible;
         if (summary.activity == Activity::active) {
             gv.indicator.Width(16);
             gv.indicator.Background(SolidColorBrush(dark
@@ -1654,13 +2062,22 @@ void Presentation::UpdateGroupIndicators() {
                 ? winrt::Windows::UI::ColorHelper::FromArgb(0xB0, 0xFF, 0xFF, 0xFF)
                 : winrt::Windows::UI::ColorHelper::FromArgb(0x88, 0x00, 0x00, 0x00)));
             gv.indicator.Visibility(Visibility::Visible);
-            StyleTaskbarButton(gv.button, !tray_visible && expanded_set.contains(group.id));
+            StyleTaskbarButton(gv.button, !tray_visible && is_expanded);
             AutomationProperties::SetItemStatus(gv.button, L"Running");
         } else {
             gv.indicator.Visibility(Visibility::Collapsed);
-            StyleTaskbarButton(gv.button, !tray_visible && expanded_set.contains(group.id));
+            StyleTaskbarButton(gv.button, !tray_visible && is_expanded);
             AutomationProperties::SetItemStatus(gv.button, L"Idle");
+        }
+        // F02: Subtle native Windows orange/red highlight on collapsed group when member requests attention.
+        if (summary.attention && !tray_visible) {
+            gv.button.Background(SolidColorBrush(dark
+                ? winrt::Windows::UI::ColorHelper::FromArgb(0x44, 0xFF, 0x5A, 0x4E)
+                : winrt::Windows::UI::ColorHelper::FromArgb(0x34, 0xE8, 0x11, 0x23)));
+            gv.indicator.Background(SolidColorBrush(dark
+                ? winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xFF, 0x6B, 0x6B)
+                : winrt::Windows::UI::ColorHelper::FromArgb(0xFF, 0xE8, 0x11, 0x23)));
+            gv.indicator.Visibility(Visibility::Visible);
         }
     }
 }
-
