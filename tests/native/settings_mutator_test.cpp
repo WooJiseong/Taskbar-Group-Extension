@@ -120,14 +120,24 @@ void TestMutationsAndRoundtrip() {
     Expect(s_reset.has_value() && s_reset->groups[1].icon.mode == GroupIconMode::composite,
         "reset icon back to composite");
 
-    // Serialize -> Parse roundtrip (C10 / F01).
-    const auto json = SerializeSettings(*s_emoji);
+    // SetGroupBulkLocks persistence (F03): defaults are launch unlocked (false), close locked (true).
+    Expect(!s_emoji->groups[1].bulk_launch_locked && s_emoji->groups[1].bulk_close_locked,
+        "bulk lock defaults match F03");
+    const auto s_locks = SetGroupBulkLocks(*s_emoji, kGroup1, true, false);
+    Expect(s_locks.has_value() && s_locks->groups[1].bulk_launch_locked && !s_locks->groups[1].bulk_close_locked,
+        "toggle both bulk locks");
+    Expect(!SetGroupBulkLocks(*s_emoji, "00000000000000000000000000000000", true, std::nullopt).has_value(),
+        "unknown group bulk lock rejected");
+
+    // Serialize -> Parse roundtrip (C10 / F01 / F03).
+    const auto json = SerializeSettings(*s_locks);
     Expect(json.has_value(), "serialize settings");
     const auto reparsed = ParseSettings(*json);
     Expect(reparsed.has_value() && reparsed->groups.size() == 2 && reparsed->apps.size() == 2 &&
-        reparsed->root_order == s_emoji->root_order &&
+        reparsed->root_order == s_locks->root_order &&
+        reparsed->groups[1].bulk_launch_locked && !reparsed->groups[1].bulk_close_locked &&
         reparsed->groups[1].icon == (GroupIcon{GroupIconMode::emoji, "", "", "", "\xF0\x9F\x9A\x80"}),
-        "roundtrip parse matches including emoji icon");
+        "roundtrip parse matches including emoji icon and bulk locks");
 
     // Root-order monotonicity: empty Group 2 before Group 1 projects Group 2 first (C02/C04).
     constexpr std::array strip{

@@ -57,6 +57,30 @@ public sealed class SettingsStore
         return Install(SettingsDocument.Empty, preserveCurrentAsBackup: false);
     }
 
+    public void ExportToPath(string destinationPath)
+    {
+        if (string.IsNullOrWhiteSpace(destinationPath) || !Path.IsPathFullyQualified(destinationPath))
+            throw new InvalidDataException("Export destination must be a full local file path.");
+        using var writerLock = OpenWriterLock();
+        var current = Load();
+        byte[] bytes = SettingsFormat.Write(current);
+        string? parent = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrEmpty(parent))
+            Directory.CreateDirectory(parent);
+        using var stream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        stream.Write(bytes);
+        stream.Flush(flushToDisk: true);
+    }
+
+    public SettingsDocument ImportDisabledFromPath(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !Path.IsPathFullyQualified(sourcePath))
+            throw new InvalidDataException("Import source must be a full local file path.");
+        using var writerLock = OpenWriterLock();
+        var imported = ReadDocument(sourcePath);
+        return Install(imported with { Enabled = false }, preserveCurrentAsBackup: true);
+    }
+
     private FileStream OpenWriterLock()
     {
         Directory.CreateDirectory(directory);

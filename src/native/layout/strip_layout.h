@@ -3,6 +3,7 @@
 #include "settings/settings_snapshot.h"
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@ namespace taskbar_group {
 inline constexpr float kExpandedMemberWidthScale = 0.86f;
 inline constexpr float kExpandedDividerGap = 4.0f;
 inline constexpr float kExpandedTrayEndPad = 4.0f;
+inline constexpr float kExpandedScrollButtonWidth = 20.0f;
 
 struct StripRect {
     float x{};
@@ -43,6 +45,13 @@ struct PlannedGroupButton {
     // Bounding boxes of visible child buttons (both live native and dormant)
     // belonging to this group while expanded, used for hover/region hit-testing.
     std::vector<StripRect> member_bounds;
+    // F05 group-internal scroll state when expanded members exceed available strip width.
+    bool overflowed{};
+    std::size_t total_members{};
+    std::size_t scroll_offset{};
+    std::size_t visible_members{};
+    StripRect scroll_left_bounds{};
+    StripRect scroll_right_bounds{};
 };
 
 struct PlannedDormantButton {
@@ -67,6 +76,7 @@ struct PlannedStripLayout {
     std::span<const StripNativeItem> native_items,
     std::span<const std::string_view> expanded_groups,
     float strip_width,
-    float strip_height);
+    float strip_height,
+    const std::map<std::string_view, std::size_t>& scroll_offsets = {});
 
 }  // namespace taskbar_group

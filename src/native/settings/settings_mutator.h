@@ -33,6 +33,10 @@ namespace taskbar_group {
 [[nodiscard]] std::optional<SettingsSnapshot> SetGroupIcon(
     const SettingsSnapshot& snapshot, std::string_view group_id, GroupIcon icon);
 
+[[nodiscard]] std::optional<SettingsSnapshot> SetGroupBulkLocks(
+    const SettingsSnapshot& snapshot, std::string_view group_id,
+    std::optional<bool> bulk_launch_locked, std::optional<bool> bulk_close_locked);
+
 // Index is relative to the destination list after detaching item_id from its source.
 [[nodiscard]] std::optional<SettingsSnapshot> MoveItem(
     const SettingsSnapshot& snapshot, std::string_view item_id,

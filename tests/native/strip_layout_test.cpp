@@ -155,12 +155,78 @@ void TestReorderedGroupsNoFloatingGapAndRootAppReorder() {
         "App.B slides into x=44 and App.A slides into x=88");
 }
 
+void TestOverflowGroupInternalScroll() {
+    constexpr auto kAppD = "dddddddddddddddddddddddddddddddd";
+    constexpr auto kAppE = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    SettingsSnapshot s{
+        .revision = kRev,
+        .enabled = true,
+        .interaction = {},
+        .nested_groups = false,
+        .group_overrides = false,
+        .apps = {
+            {kAppA, "A", "App.A"},
+            {kAppB, "B", "App.B"},
+            {kAppC, "C", "App.C"},
+            {kAppD, "D", "App.D"},
+            {kAppE, "E", "App.E"},
+        },
+        .groups = {
+            {kGroup1, "BigGroup", {kAppA, kAppB, kAppC, kAppD, kAppE}, false, true, std::nullopt},
+        },
+        .root_order = {kGroup1},
+    };
+    // Strip width 320, trailing fixed slot at x=288..320.
+    // Prefix Start(0..44) + G1(44..88) + Other(44px) = 132px; remaining for expanded members+scroll = 156px!
+    // 5 members * 38px = 190px > 156px -> activates F05 group-internal scroll!
+    const std::vector<StripNativeItem> items{
+        {"", {0, 4, 44, 40}, false, true},          // 0: Start
+        {"App.A", {44, 4, 44, 40}, false, true},    // 1
+        {"App.B", {88, 4, 44, 40}, false, true},    // 2
+        {"App.C", {132, 4, 44, 40}, false, true},   // 3
+        {"App.D", {176, 4, 44, 40}, false, true},   // 4
+        {"App.E", {220, 4, 44, 40}, false, true},   // 5
+        {"App.Other", {244, 4, 44, 40}, false, true}, // 6: trailing ungrouped
+        {"", {288, 4, 32, 40}, true, true},         // 7: trailing fixed protected slot
+    };
+    const std::array<std::string_view, 1> exp{kGroup1};
+    const auto p0 = PlanMultiGroupStrip(s, items, exp, 320.0f, 48.0f);
+    Expect(p0.has_value() && p0->groups.size() == 1, "F05 overflow scroll plan succeeds");
+    const auto& g0 = p0->groups[0];
+    Expect(g0.overflowed && g0.total_members == 5 && g0.visible_members == 2 && g0.scroll_offset == 0,
+        "F05 fits 2 of 5 members with scroll buttons without intruding trailing fixed slot");
+    Expect(g0.scroll_left_bounds.width == kExpandedScrollButtonWidth &&
+        g0.scroll_right_bounds.width == kExpandedScrollButtonWidth,
+        "F05 scroll buttons allocated");
+    Expect(!p0->native_slots[1].hide && !p0->native_slots[2].hide &&
+        p0->native_slots[3].hide && p0->native_slots[4].hide && p0->native_slots[5].hide,
+        "F05 offset=0 shows A,B and hides C,D,E");
+    Expect(!p0->native_slots[6].hide && p0->native_slots[6].bounds.x + p0->native_slots[6].bounds.width <= 288.0f,
+        "F05 trailing ungrouped app stays visible before fixed slot");
+
+    // Scroll to offset=2 -> shows C,D and hides A,B,E.
+    const std::map<std::string_view, std::size_t> off2{{kGroup1, 2}};
+    const auto p2 = PlanMultiGroupStrip(s, items, exp, 320.0f, 48.0f, off2);
+    Expect(p2.has_value() && p2->groups[0].scroll_offset == 2 &&
+        p2->native_slots[1].hide && p2->native_slots[2].hide &&
+        !p2->native_slots[3].hide && !p2->native_slots[4].hide && p2->native_slots[5].hide,
+        "F05 offset=2 shifts window to C,D");
+
+    // Out-of-bounds offset=99 clamps to total - visible = 3 (D,E).
+    const std::map<std::string_view, std::size_t> off99{{kGroup1, 99}};
+    const auto p99 = PlanMultiGroupStrip(s, items, exp, 320.0f, 48.0f, off99);
+    Expect(p99.has_value() && p99->groups[0].scroll_offset == 3 &&
+        !p99->native_slots[4].hide && !p99->native_slots[5].hide,
+        "F05 excessive offset clamps cleanly to tail");
+}
+
 }  // namespace
 
 int main() {
     try {
         TestMultiGroupAndEmptyAndDormant();
         TestReorderedGroupsNoFloatingGapAndRootAppReorder();
+        TestOverflowGroupInternalScroll();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

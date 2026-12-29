@@ -175,6 +175,23 @@ std::optional<SettingsSnapshot> SetGroupIcon(
     return Validated(std::move(next));
 }
 
+std::optional<SettingsSnapshot> SetGroupBulkLocks(
+    const SettingsSnapshot& snapshot, std::string_view group_id,
+    std::optional<bool> bulk_launch_locked, std::optional<bool> bulk_close_locked) {
+    auto next = snapshot;
+    const auto group = std::ranges::find(next.groups, group_id, &ConfiguredGroup::id);
+    if (group == next.groups.end()) {
+        return std::nullopt;
+    }
+    if (bulk_launch_locked) {
+        group->bulk_launch_locked = *bulk_launch_locked;
+    }
+    if (bulk_close_locked) {
+        group->bulk_close_locked = *bulk_close_locked;
+    }
+    return Validated(std::move(next));
+}
+
 std::optional<SettingsSnapshot> MoveItem(
     const SettingsSnapshot& snapshot, std::string_view item_id,
     std::optional<std::string_view> destination_group_id, std::size_t destination_index) {

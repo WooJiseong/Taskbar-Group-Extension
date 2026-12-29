@@ -49,7 +49,15 @@ try
     var recovered = store.RecoverDisabled();
     Check(!recovered.Enabled && recovered.Groups.Length == 2 && recovered.Revision != saved.Revision,
         "validated backup recovery installs disabled snapshot");
+    var exportPath = Path.Combine(temporary.FullName, "export-synthetic.json");
+    store.ExportToPath(exportPath);
     Check(store.ResetDisabled().Groups.IsEmpty, "reset removes configured groups");
+    var imported = store.ImportDisabledFromPath(exportPath);
+    Check(!imported.Enabled && imported.Groups.Length == 2,
+        "export/import round-trip installs validated disabled snapshot");
+    var corruptExport = Path.Combine(temporary.FullName, "corrupt-export.json");
+    File.WriteAllText(corruptExport, "{\"schemaVersion\": 999}");
+    Reject(() => store.ImportDisabledFromPath(corruptExport), "corrupt import rejected");
 }
 finally
 {
