@@ -7,9 +7,11 @@
 #include <shlobj.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <vector>

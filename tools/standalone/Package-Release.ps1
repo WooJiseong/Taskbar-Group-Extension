@@ -3,8 +3,10 @@
 param(
     [Parameter(Mandatory)]
     [string]$Version,
-    [Parameter(Mandatory)]
-    [string]$CompilerBin,
+    [ValidateSet('Auto', 'Msvc', 'Clang')]
+    [string]$Toolchain = 'Auto',
+    [string]$CompilerBin = '',
+    [string]$WinrtIncludeDir = '',
     [Parameter(Mandatory)]
     [string]$NlohmannIncludeDir,
     [Parameter(Mandatory)]
@@ -21,9 +23,15 @@ $stageDir = Join-Path $outAbs 'stage'
 if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
+if ($Toolchain -eq 'Auto') {
+    $Toolchain = if ($CompilerBin) { 'Clang' } else { 'Msvc' }
+}
+
 # 1. Build standalone DLL + Host + self-contained WinUI 3 Manager App into clean stage dir
 & (Join-Path $PSScriptRoot 'Build-Standalone.ps1') `
+    -Toolchain $Toolchain `
     -CompilerBin $CompilerBin `
+    -WinrtIncludeDir $WinrtIncludeDir `
     -NlohmannIncludeDir $NlohmannIncludeDir `
     -MinHookDir $MinHookDir `
     -OutputDir $stageDir `
@@ -72,15 +80,32 @@ try {
 }
 
 # 4. Compile non-admin self-extracting TaskbarGroupSetup.exe and append Portable ZIP + 32-byte trailer
-$clang = Join-Path (Resolve-Path -LiteralPath $CompilerBin).Path 'clang++.exe'
 $setupStub = Join-Path $outAbs '_setup_stub.exe'
-& $clang -std=c++23 -O2 -static -mwindows -municode -target x86_64-w64-mingw32 `
-    -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX `
-    "-ffile-prefix-map=$repoRoot=/src" '-Wl,--strip-all' `
-    (Join-Path $repoRoot 'src\standalone\setup_main.cpp') `
-    -ladvapi32 -lole32 -lshell32 -luser32 -luuid `
-    -o $setupStub
-if ($LASTEXITCODE -ne 0) { throw "Setup stub compile failed ($LASTEXITCODE)" }
+$setupSrc = Join-Path $repoRoot 'src\standalone\setup_main.cpp'
+if ($Toolchain -eq 'Clang') {
+    $clang = Join-Path (Resolve-Path -LiteralPath $CompilerBin).Path 'clang++.exe'
+    & $clang -std=c++23 -O2 -static -mwindows -municode -target x86_64-w64-mingw32 `
+        -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX `
+        "-DTGX_APP_VERSION_RAW=$Version" `
+        "-ffile-prefix-map=$repoRoot=/src" '-Wl,--strip-all' `
+        $setupSrc `
+        -ladvapi32 -lole32 -lshell32 -luser32 -luuid `
+        -o $setupStub
+    if ($LASTEXITCODE -ne 0) { throw "Setup stub compile failed ($LASTEXITCODE)" }
+} else {
+    $cl = (Get-Command 'cl.exe' -ErrorAction Stop).Source
+    $stubObj = Join-Path $outAbs '_setup_stub.obj'
+    & $cl /nologo /std:c++20 /O2 /MT /EHsc /utf-8 /DNDEBUG `
+        /DUNICODE /D_UNICODE /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNOMINMAX `
+        "/DTGX_APP_VERSION_RAW=$Version" `
+        "/pathmap:$repoRoot=/src" `
+        "/Fo$stubObj" "/Fe$setupStub" `
+        $setupSrc `
+        /link /SUBSYSTEM:WINDOWS /DEBUG:NONE /OPT:REF /OPT:ICF `
+        advapi32.lib ole32.lib shell32.lib user32.lib uuid.lib
+    if ($LASTEXITCODE -ne 0) { throw "MSVC Setup stub compile failed ($LASTEXITCODE)" }
+    Remove-Item -LiteralPath $stubObj -Force -ErrorAction SilentlyContinue
+}
 
 $setupExe = Join-Path $outAbs "TaskbarGroupExtension-v$Version-win-x64-Setup.exe"
 $stubBytes = [IO.File]::ReadAllBytes($setupStub)
@@ -112,6 +137,7 @@ $sumsPath = Join-Path $outAbs 'SHA256SUMS.txt'
 
 [ordered]@{
     version = $Version
+    toolchain = $Toolchain
     allowlistEntries = $relPaths.Count
     portableZip = $portableZip
     portableZipBytes = (Get-Item -LiteralPath $portableZip).Length

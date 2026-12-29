@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - 'release/v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.46.0-beta)'
+        required: true
+        default: '0.46.0-beta'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x64 Standalone Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = ''
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $ver = '${{ github.event.inputs.version }}'.TrimStart('v')
+          } elseif ('${{ github.ref }}'.StartsWith('refs/tags/v')) {
+            $ver = '${{ github.ref_name }}'.Substring(1)
+          } elseif ('${{ github.ref }}'.StartsWith('refs/heads/release/v')) {
+            $ver = '${{ github.ref_name }}'.Substring('release/v'.Length)
+          } else {
+            throw "Unsupported release ref: ${{ github.ref }}"
+          }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid semantic version: $ver"
+          }
+          $isPre = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ github.event.inputs.prerelease }}' -eq 'true'
+          } else {
+            $ver -match '-'
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release: v$ver (prerelease=$isPre)"
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run C++ native unit tests (CMake + CTest)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Run C# settings unit tests (.NET 10)
+        shell: pwsh
+        run: dotnet run --project tests/managed/TaskbarGroup.Settings.Tests.csproj -c Release
+
+      - name: Prepare pinned MinHook v1.3.3 & C++/WinRT (WinUI 2) headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'tgx-deps'
+          if (Test-Path $deps) { Remove-Item $deps -Recurse -Force }
+          New-Item -ItemType Directory -Path $deps -Force | Out-Null
+
+          # 1. MinHook v1.3.3 (BSD-2-Clause, SHA-256 pinned)
+          $mhTar = Join-Path $deps 'minhook-1.3.3.tar.gz'
+          Invoke-WebRequest -Uri 'https://codeload.github.com/TsudaKageyu/minhook/tar.gz/refs/tags/v1.3.3' -OutFile $mhTar
+          $mhHash = (Get-FileHash -LiteralPath $mhTar -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($mhHash -ne '5bec16358ec9086d4593124bf558635e89135abea2c76e5761ecaf09f4546b19') {
+            throw "MinHook SHA-256 mismatch: $mhHash"
+          }
+          tar.exe -xzf $mhTar -C $deps
+          $mhDir = (Get-ChildItem -LiteralPath $deps -Directory -Filter 'minhook-*' | Select-Object -First 1).FullName
+
+          # 2. Microsoft.UI.Xaml 2.8.6 (WinUI 2 metadata) & Microsoft.Windows.CppWinRT 2.0.240405.15
+          $winuiPkg = Join-Path $deps 'microsoft.ui.xaml.2.8.6.zip'
+          $cppwinrtPkg = Join-Path $deps 'microsoft.windows.cppwinrt.2.0.240405.15.zip'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.UI.Xaml/2.8.6' -OutFile $winuiPkg
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/2.0.240405.15' -OutFile $cppwinrtPkg
+
+          $winuiDir = Join-Path $deps 'winui2'
+          $cppwinrtDir = Join-Path $deps 'cppwinrt'
+          Expand-Archive -LiteralPath $winuiPkg -DestinationPath $winuiDir -Force
+          Expand-Archive -LiteralPath $cppwinrtPkg -DestinationPath $cppwinrtDir -Force
+
+          $cppwinrtExe = Join-Path $cppwinrtDir 'bin\cppwinrt.exe'
+          $winuiWinmd = Join-Path $winuiDir 'lib\uap10.0\Microsoft.UI.Xaml.winmd'
+          $sdkWinmd = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\UnionMetadata' -Recurse -Filter 'Windows.winmd' |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkWinmd) { throw 'Windows SDK UnionMetadata Windows.winmd not found' }
+
+          $winrtInc = Join-Path $deps 'winrt_inc'
+          New-Item -ItemType Directory -Path $winrtInc -Force | Out-Null
+          Write-Host "Generating C++/WinRT headers from $sdkWinmd + $winuiWinmd"
+          & $cppwinrtExe -in $sdkWinmd -in $winuiWinmd -out $winrtInc
+          if ($LASTEXITCODE -ne 0) { throw "cppwinrt.exe failed ($LASTEXITCODE)" }
+          if (-not (Test-Path (Join-Path $winrtInc 'winrt\Microsoft.UI.Xaml.Controls.h'))) {
+            throw 'Expected winrt\Microsoft.UI.Xaml.Controls.h was not generated'
+          }
+
+          $nlDir = (Resolve-Path 'build\_deps\nlohmann_json-src\include').Path
+          "MINHOOK_DIR=$mhDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WINRT_INC=$winrtInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NLOHMANN_INC=$nlDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Gate 3 standalone release package (Setup.exe + Portable.zip + SHA256SUMS.txt)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'tgx-release'
+          if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
+          $json = & .\tools\standalone\Package-Release.ps1 `
+            -Version '${{ steps.meta.outputs.version }}' `
+            -Toolchain Msvc `
+            -WinrtIncludeDir $env:WINRT_INC `
+            -NlohmannIncludeDir $env:NLOHMANN_INC `
+            -MinHookDir $env:MINHOOK_DIR `
+            -OutputDir $outDir
+          Write-Host $json
+          "RELEASE_OUT=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify P04 release artifact gate (allowlist, checksums, zero host path leakage)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.version }}'
+          $outDir = $env:RELEASE_OUT
+          $zipPath = Join-Path $outDir "TaskbarGroupExtension-v$ver-win-x64-Portable.zip"
+          $exePath = Join-Path $outDir "TaskbarGroupExtension-v$ver-win-x64-Setup.exe"
+          $allowPath = Join-Path $outDir "TaskbarGroupExtension-v$ver-win-x64-allowlist.txt"
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+
+          # 1. Exact allowlist 1:1 parity & disallowed file extension check
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $allow = [IO.File]::ReadAllLines($allowPath) | Where-Object { $_ -ne '' } | Sort-Object
+          $z = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = $z.Entries | ForEach-Object { $_.FullName } | Sort-Object
+            if ((Compare-Object $allow $entries).Count -ne 0) {
+              throw 'P04 FAILED: Portable.zip entries do not match allowlist 1:1'
+            }
+            $bad = $entries | Where-Object { $_ -match '\.(pdb|nupkg|zip|ps1|log)$' }
+            if ($bad) { throw "P04 FAILED: disallowed files in archive: $($bad -join ', ')" }
+          } finally { $z.Dispose() }
+
+          # 2. Verify SHA256SUMS.txt
+          $expected = @{}
+          foreach ($line in Get-Content -LiteralPath $sumsPath) {
+            if ($line -match '^([0-9a-f]{64})\s+(.+)$') { $expected[$Matches[2]] = $Matches[1] }
+          }
+          foreach ($f in @($exePath, $zipPath)) {
+            $name = [IO.Path]::GetFileName($f)
+            $actual = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expected[$name] -ne $actual) { throw "P04 FAILED: SHA-256 mismatch for $name" }
+          }
+
+          # 3. Verify zero runner workspace path leakage in own native/managed binaries
+          $wsPattern = [regex]::Escape($env:GITHUB_WORKSPACE)
+          $stage = Join-Path $outDir 'stage'
+          foreach ($bin in @('TaskbarGroupExtension.dll', 'TaskbarGroupHost.exe', 'TaskbarGroup.Manager.dll', 'TaskbarGroup.Settings.dll')) {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $stage $bin))
+            $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+            $utf16 = [Text.Encoding]::Unicode.GetString($bytes)
+            if ($ascii -match $wsPattern -or $utf16 -match $wsPattern) {
+              throw "P04 FAILED: workspace path leaked into $bin"
+            }
+          }
+          Write-Host "P04 Release Artifact Gate PASS ($($allow.Count) allowlisted entries, SHA-256 verified, 0 path leaks)"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.meta.outputs.version }}'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $outDir = $env:RELEASE_OUT
+          $exePath = Join-Path $outDir "TaskbarGroupExtension-v$ver-win-x64-Setup.exe"
+          $zipPath = Join-Path $outDir "TaskbarGroupExtension-v$ver-win-x64-Portable.zip"
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+
+          $sumsText = [IO.File]::ReadAllText($sumsPath).Trim()
+          $notesFile = Join-Path $outDir 'release-notes.md'
+          $notesTemplate = @'
+          ## Taskbar Group Extension __TAG__ (Windows 11 x64 Standalone)
+
+          Windhawk나 관리자 권한 없이 Windows 11 기본 작업 표시줄 안에서 앱 그룹을 네이티브 인라인으로 사용할 수 있는 독립 실행 릴리스입니다.
+
+          ### 설치 방법
+          - **독립 설치기 (권장)**: `TaskbarGroupExtension-v__VER__-win-x64-Setup.exe` 실행 → `%LOCALAPPDATA%\Programs\TaskbarGroupExtension\` 설치, 시작 메뉴 바로가기 및 `Windows 설정 → 앱 → 설치된 앱` 원클릭 제거·원복 등록.
+          - **포터블**: `TaskbarGroupExtension-v__VER__-win-x64-Portable.zip` 압축 해제 후 `Start-TaskbarGroupExtension.cmd` 실행 (`Stop-TaskbarGroupExtension.cmd`로 탐색기 무재시작 중지).
+
+          ### 주요 포함 기능 (Gate 0 ~ Gate 3)
+          - **독립 실행 로더(`TaskbarGroupHost.exe`)**: MinHook v1.3.3 + Windows 기본 `WinHTTP`/`dbghelp.dll` PDB 심볼 캐시, 유휴 CPU `0%`, Explorer 재시작 자동 복원(`N11`), 탐색기 무재시작 언로드/제거.
+          - **네이티브 인라인 UI & 상호작용**: 0-그룹 시작, 앱 겹쳐 드롭 그룹 생성, 4아이콘 상단 팝업, 통합 Fluent 캡슐 트레이(`0.86×` 축소), Notion 2탭 이모지/아이콘 피커, 통합 Fluent 우클릭 메뉴(`Flyout`).
+          - **일괄 제어·알림·오버플로우·관리 앱**: 일괄 실행/정상 `WM_CLOSE` 종료 + 분리 잠금 토글(`F03/F04`), `HSHELL_FLASH` 알림 점/주의 하이라이트(`F02`), 오버플로우 자동 접힘 및 `<`/`>` 내부 스크롤(`F05`), Self-contained `.NET 10` WinUI 3 관리 앱(`F06/F07`).
+
+          ### 호환성 및 검증 범위
+          - **지원 정책**: Windows 11 x64 (`Build >= 22621`), 런타임 `Taskbar.View.dll` 심볼 및 XAML 계약 검증 실패 시 Fail-Closed(네이티브 유지).
+          - **실기 검증 환경**: Windows 11 Education 26H2 (`26300.10251`, x64, 단일 모니터 100% DPI). 물리 멀티 모니터(`F08`) 및 `125%/150%` 고배율 DPI(`F09`)는 미검증(`NOT TESTED`).
+
+          ### SHA-256 체크섬
+          ```text
+          __SUMS__
+          ```
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__VER__', $ver).Replace('__SUMS__', $sumsText)
+          [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))
+
+          $exists = $false
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag --repo '${{ github.repository }}' 2>&1 | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            & gh release upload $tag $exePath $zipPath $sumsPath --repo '${{ github.repository }}' --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            & gh release edit $tag --repo '${{ github.repository }}' --notes-file $notesFile
+          } else {
+            $ghArgs = @(
+              'release', 'create', $tag,
+              $exePath, $zipPath, $sumsPath,
+              '--repo', '${{ github.repository }}',
+              '--target', '${{ github.sha }}',
+              '--title', "Taskbar Group Extension $tag",
+              '--notes-file', $notesFile
+            )
+            if ('${{ steps.meta.outputs.prerelease }}' -eq 'true') {
+              $ghArgs += '--prerelease'
+            }
+            & gh @ghArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed ($LASTEXITCODE)" }

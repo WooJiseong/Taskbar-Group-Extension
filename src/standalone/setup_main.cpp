@@ -9,13 +9,17 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -24,7 +28,15 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr PCWSTR kAppName = L"Taskbar Group Extension";
+#define TGX_WIDEN_IMPL(x) L##x
+#define TGX_WIDEN(x) TGX_WIDEN_IMPL(x)
+#define TGX_STRINGIFY_IMPL(x) #x
+#define TGX_STRINGIFY(x) TGX_STRINGIFY_IMPL(x)
+#ifdef TGX_APP_VERSION_RAW
+constexpr PCWSTR kAppVersion = TGX_WIDEN(TGX_STRINGIFY(TGX_APP_VERSION_RAW));
+#else
 constexpr PCWSTR kAppVersion = L"0.46.0-beta";
+#endif
 constexpr PCWSTR kPublisher = L"Taskbar Group Extension Contributors";
 constexpr PCWSTR kUninstallKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaskbarGroupExtension";
 constexpr char kPayloadMagic[16] = {'T','G','X','P','A','Y','L','O','A','D','V','1','\0','\0','\0','\0'};
