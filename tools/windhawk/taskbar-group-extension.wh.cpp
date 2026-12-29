@@ -2,7 +2,7 @@
 // @id              taskbar-group-extension
 // @name            Taskbar Group Extension
 // @description     Native Windows 11 inline taskbar group extension driven by shared settings.json
-// @version         0.45
+// @version         0.46
 // @include         %SystemRoot%\explorer.exe
 // @architecture    amd64
 // ==/WindhawkMod==
@@ -34,6 +34,7 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.h>
 
+#include <propsys.h>
 #include <robuffer.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -329,6 +330,13 @@ AttachOutcome Attach(const ItemsRepeater& repeater) {
         }));
         state.frame.AddHandler(UIElement::PointerReleasedEvent(), state.pointer_release_handler, true);
         state.pointer_release_registered = true;
+        state.wheel_handler = box_value(PointerEventHandler([&state](const auto&, const PointerRoutedEventArgs& args) {
+            try {
+                state.HandlePointerWheel(args);
+            } catch (...) {}
+        }));
+        state.frame.AddHandler(UIElement::PointerWheelChangedEvent(), state.wheel_handler, true);
+        state.wheel_registered = true;
         state.UpdateGroupIndicators();
         state.timer_tick = state.timer.Tick([&state](const auto&, const auto&) {
             try {
@@ -746,10 +754,132 @@ DWORD WINAPI SettingsWatcherThread(void*) {
     return 0;
 }
 
+winrt::handle shell_hook_thread{nullptr};
+std::atomic<HWND> shell_hook_hwnd{nullptr};
+UINT shell_hook_msg{0};
+
+void PostStateSyncToUi() {
+    CoreDispatcher dispatcher{nullptr};
+    {
+        const std::scoped_lock lock(dispatcher_lock);
+        if (owner_dispatcher) {
+            dispatcher = owner_dispatcher.get();
+        }
+    }
+    if (!dispatcher || !running.load(std::memory_order_acquire)) {
+        return;
+    }
+    try {
+        dispatcher.RunAsync(CoreDispatcherPriority::Normal, [] {
+            if (running && presentation && !presentation->restoring && !presentation->pending_restore) {
+                presentation->ScheduleStateSync();
+            }
+        });
+    } catch (...) {}
+}
+
+LRESULT CALLBACK ShellHookAttentionWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (shell_hook_msg != 0 && msg == shell_hook_msg && running.load(std::memory_order_acquire)) {
+        const auto target = reinterpret_cast<HWND>(lparam);
+        bool changed = false;
+        if (wparam == HSHELL_FLASH && target && IsWindow(target)) {
+            const auto aumid = ResolveWindowAumid(target);
+            if (!aumid.empty()) {
+                const std::scoped_lock alock(attention_lock);
+                auto& slot = flashing_windows[target];
+                if (slot != aumid) {
+                    slot = aumid;
+                    changed = true;
+                }
+            }
+        } else if (wparam == HSHELL_WINDOWACTIVATED || wparam == HSHELL_RUDEAPPACTIVATED) {
+            const auto aumid = (target && IsWindow(target)) ? ResolveWindowAumid(target) : std::wstring{};
+            const std::scoped_lock alock(attention_lock);
+            for (auto it = flashing_windows.begin(); it != flashing_windows.end(); ) {
+                if (it->first == target || (!aumid.empty() && MatchesAumidOrExeWide(it->second, aumid))) {
+                    it = flashing_windows.erase(it);
+                    changed = true;
+                } else {
+                    ++it;
+                }
+            }
+        } else if (wparam == HSHELL_WINDOWDESTROYED && target) {
+            const std::scoped_lock alock(attention_lock);
+            if (flashing_windows.erase(target) > 0) {
+                changed = true;
+            }
+        }
+        if (changed) {
+            PostStateSyncToUi();
+        }
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        DeregisterShellHookWindow(hwnd);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+DWORD WINAPI ShellHookAttentionThread(void*) {
+    constexpr PCWSTR kCls = L"TaskbarGroupExtShellHookWnd";
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<PCWSTR>(&ShellHookAttentionWndProc), &self);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ShellHookAttentionWndProc;
+    wc.hInstance = self;
+    wc.lpszClassName = kCls;
+    RegisterClassExW(&wc);
+
+    shell_hook_msg = RegisterWindowMessageW(L"SHELLHOOK");
+    const HWND hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kCls, L"", WS_POPUP,
+        0, 0, 0, 0, nullptr, nullptr, self, nullptr);
+    if (!hwnd) {
+        UnregisterClassW(kCls, self);
+        return 0;
+    }
+    shell_hook_hwnd.store(hwnd, std::memory_order_release);
+    RegisterShellHookWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    shell_hook_hwnd.store(nullptr, std::memory_order_release);
+    UnregisterClassW(kCls, self);
+    {
+        const std::scoped_lock alock(attention_lock);
+        flashing_windows.clear();
+    }
+    return 0;
+}
+
+void StopShellHookAttentionMonitor() {
+    if (const HWND hwnd = shell_hook_hwnd.load(std::memory_order_acquire)) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    if (shell_hook_thread) {
+        WaitForSingleObject(shell_hook_thread.get(), 3000);
+        shell_hook_thread.close();
+    }
+}
+
 void StartSettingsWatcher() {
     watcher_stop_event.attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (watcher_stop_event) {
         watcher_thread.attach(CreateThread(nullptr, 0, SettingsWatcherThread, nullptr, 0, nullptr));
+    }
+    if (!shell_hook_thread) {
+        shell_hook_thread.attach(CreateThread(nullptr, 0, ShellHookAttentionThread, nullptr, 0, nullptr));
     }
 }
 
@@ -1024,14 +1154,30 @@ BOOL Wh_ModInit() {
             OutputDebugStringA("TGExt: startup: Explorer image inspection failed");
             return FALSE;
         }
+#ifdef TGX_STANDALONE
+        // Gate 3 Symbol/ABI runtime verification mode: allow any Windows 11 x64 build (>= 22621)
+        // whose Taskbar.View.dll passes exact PDB symbol resolution and live XAML contract probes.
+        if (build->build < 22621) {
+            OutputDebugStringA("TGExt: startup: unsupported Windows OS build (< 22621)");
+            return FALSE;
+        }
+#else
         if (!MatchesExplorerTarget(*build)) {
             OutputDebugStringA("TGExt: startup: Explorer images do not match the supported build");
             return FALSE;
         }
-    } else if (!MatchesCurrentExplorerProcessTarget()) {
+#endif
+    } else
+#ifdef TGX_STANDALONE
+    {
+        // Deferred startup waiting for Taskbar.View.dll on Windows 11.
+    }
+#else
+    if (!MatchesCurrentExplorerProcessTarget()) {
         OutputDebugStringA("TGExt: startup: Explorer images do not match the supported build");
         return FALSE;
     }
+#endif
 
     const auto snapshot = ReadCurrentUserSettings();
     if (!snapshot) {
@@ -1139,6 +1285,7 @@ void Wh_ModBeforeUninit() {
         watcher_thread.close();
     }
     watcher_stop_event.close();
+    StopShellHookAttentionMonitor();
     {
         const std::scoped_lock lock(deferred_lock);
     }
