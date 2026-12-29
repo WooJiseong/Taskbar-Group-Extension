@@ -96,27 +96,30 @@ jobs:
           tar.exe -xzf $mhTar -C $deps
           $mhDir = (Get-ChildItem -LiteralPath $deps -Directory -Filter 'minhook-*' | Select-Object -First 1).FullName
 
-          # 2. Microsoft.UI.Xaml 2.8.6 (WinUI 2 metadata) & Microsoft.Windows.CppWinRT 2.0.240405.15
+          # 2. Microsoft.UI.Xaml 2.8.6 (WinUI 2), Microsoft.Web.WebView2 1.0.1264.42 (WinUI 2 metadata dep)
+          #    and Microsoft.Windows.CppWinRT 2.0.240405.15
           $winuiPkg = Join-Path $deps 'microsoft.ui.xaml.2.8.6.zip'
+          $wv2Pkg = Join-Path $deps 'microsoft.web.webview2.1.0.1264.42.zip'
           $cppwinrtPkg = Join-Path $deps 'microsoft.windows.cppwinrt.2.0.240405.15.zip'
           Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.UI.Xaml/2.8.6' -OutFile $winuiPkg
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.1264.42' -OutFile $wv2Pkg
           Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/2.0.240405.15' -OutFile $cppwinrtPkg
 
           $winuiDir = Join-Path $deps 'winui2'
+          $wv2Dir = Join-Path $deps 'webview2'
           $cppwinrtDir = Join-Path $deps 'cppwinrt'
           Expand-Archive -LiteralPath $winuiPkg -DestinationPath $winuiDir -Force
+          Expand-Archive -LiteralPath $wv2Pkg -DestinationPath $wv2Dir -Force
           Expand-Archive -LiteralPath $cppwinrtPkg -DestinationPath $cppwinrtDir -Force
 
           $cppwinrtExe = Join-Path $cppwinrtDir 'bin\cppwinrt.exe'
           $winuiWinmd = Join-Path $winuiDir 'lib\uap10.0\Microsoft.UI.Xaml.winmd'
-          $sdkWinmd = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\UnionMetadata' -Recurse -Filter 'Windows.winmd' |
-            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $sdkWinmd) { throw 'Windows SDK UnionMetadata Windows.winmd not found' }
+          $wv2Winmd = Join-Path $wv2Dir 'lib\Microsoft.Web.WebView2.Core.winmd'
 
           $winrtInc = Join-Path $deps 'winrt_inc'
           New-Item -ItemType Directory -Path $winrtInc -Force | Out-Null
-          Write-Host "Generating C++/WinRT headers from $sdkWinmd + $winuiWinmd"
-          & $cppwinrtExe -in $sdkWinmd -in $winuiWinmd -out $winrtInc
+          Write-Host "Generating C++/WinRT headers from sdk + WebView2 + WinUI 2"
+          & $cppwinrtExe -in sdk -in $wv2Winmd -in $winuiWinmd -out $winrtInc
           if ($LASTEXITCODE -ne 0) { throw "cppwinrt.exe failed ($LASTEXITCODE)" }
           if (-not (Test-Path (Join-Path $winrtInc 'winrt\Microsoft.UI.Xaml.Controls.h'))) {
             throw 'Expected winrt\Microsoft.UI.Xaml.Controls.h was not generated'
