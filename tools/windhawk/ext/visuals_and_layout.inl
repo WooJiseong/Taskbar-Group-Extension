@@ -1520,9 +1520,11 @@ bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
                 }
             }
         }
-        PositionOverlays();
         bounds_sync_needed = true;
-        repeater.InvalidateArrange();
+        if (!arranging_inline) {
+            PositionOverlays();
+            repeater.InvalidateArrange();
+        }
         if (animate && !start_dx_map.empty() && !drag_controller.Active()) {
             const auto add_slide = [&](const UIElement& el, bool is_native, float dx) {
                 if (!el || el == dragged_element) {
@@ -1592,6 +1594,91 @@ void Presentation::ApplyNewSettings(SettingsSnapshot next_settings) {
     if (ReplanAndApply(true)) {
         UpdateGroupIndicators();
         OutputDebugStringA("TGExt: applied updated settings live");
+    }
+}
+
+void Presentation::SyncNativeGeometryDuringArrange(Size final_size) {
+    const auto view = repeater.ItemsSourceView();
+    if (repeater.ItemsSource() != native_source || !view || view.Count() > 64) {
+        return;
+    }
+    const Size effective = (final_size.Width > 0.5f && final_size.Height > 0.5f)
+        ? final_size
+        : repeater.RenderSize();
+    if (effective.Width <= 0.5f || effective.Height <= 0.5f) {
+        return;
+    }
+    const double cur_scale = repeater.XamlRoot()
+        ? repeater.XamlRoot().RasterizationScale()
+        : last_rasterization_scale;
+    const bool size_changed_now =
+        std::abs(effective.Width - stock_size.Width) > 0.5f ||
+        std::abs(effective.Height - stock_size.Height) > 0.5f;
+    const bool scale_changed_now = std::abs(cur_scale - last_rasterization_scale) > 0.01;
+
+    if (drag_controller.Active() && !size_changed_now && !scale_changed_now) {
+        return;
+    }
+
+    // original_arrange just arranged every native element to its exact stock slot for the
+    // current resolution, DPI scale, taskbar alignment, and strip width. Capture any change
+    // synchronously via LayoutInformation::GetLayoutSlot before applying our inline layout.
+    const bool force_capture = size_changed_now || scale_changed_now || stock_resync_needed;
+    bool slot_geometry_changed = false;
+    for (int index = 0; index < view.Count(); ++index) {
+        const auto element = repeater.TryGetElement(index);
+        const auto fe = element.try_as<FrameworkElement>();
+        if (!fe) {
+            continue;
+        }
+        const auto model = view.GetAt(index);
+        const auto entry_it = std::ranges::find(stock_entries, model, &LiveStockEntry::model);
+        if (entry_it == stock_entries.end()) {
+            continue;
+        }
+        const Rect slot = LayoutInformation::GetLayoutSlot(fe);
+        if (slot.Width <= 0.5f || slot.Height <= 0.5f || slot.X < -1.0f || slot.Y < -1.0f) {
+            continue;
+        }
+        const StripRect fresh{slot.X, slot.Y, slot.Width, slot.Height};
+        const auto slot_index = static_cast<std::size_t>(entry_it - stock_entries.begin());
+        if (!force_capture && slot_index < current_layout.native_slots.size()) {
+            const auto& applied_slot = current_layout.native_slots[slot_index];
+            if (!applied_slot.hide &&
+                std::abs(applied_slot.bounds.x - fresh.x) <= 0.5f &&
+                std::abs(applied_slot.bounds.y - fresh.y) <= 0.5f) {
+                // Element still holds our own previous inline arrange slot (original_arrange skipped it).
+                continue;
+            }
+        }
+        const auto& prev = entry_it->item.bounds;
+        if (std::abs(prev.x - fresh.x) > 0.5f ||
+            std::abs(prev.y - fresh.y) > 0.5f ||
+            std::abs(prev.width - fresh.width) > 0.5f ||
+            std::abs(prev.height - fresh.height) > 0.5f) {
+            entry_it->item.bounds = fresh;
+            if (!entry_it->item.app_key.empty()) {
+                cached_app_bounds[entry_it->item.app_key] = fresh;
+            }
+            slot_geometry_changed = true;
+        }
+    }
+
+    if (!size_changed_now && !scale_changed_now && !stock_resync_needed && !slot_geometry_changed) {
+        return;
+    }
+
+    if (drag_controller.Active() && (size_changed_now || scale_changed_now)) {
+        EndDrag(false);
+    }
+
+    stock_size = effective;
+    last_rasterization_scale = cur_scale;
+    stock_resync_needed = false;
+    screen_origin.reset();
+
+    if (applied) {
+        ReplanAndApply(true, false);
     }
 }
 

@@ -690,7 +690,7 @@ void Presentation::HandlePointer(const PointerRoutedEventArgs& args, std::option
     }
     const auto point = args.GetCurrentPoint(repeater).Position();
     POINT cursor{};
-    if (!screen_origin && GetCursorPos(&cursor)) {
+    if (GetCursorPos(&cursor)) {
         const auto scale = static_cast<float>(repeater.XamlRoot().RasterizationScale());
         screen_origin = Point{cursor.x - point.X * scale, cursor.y - point.Y * scale};
     }
@@ -1006,6 +1006,18 @@ void Presentation::Restore() {
     if (layout_updated) {
         repeater.LayoutUpdated(layout_updated);
         layout_updated = {};
+    }
+    if (size_changed) {
+        repeater.SizeChanged(size_changed);
+        size_changed = {};
+    }
+    if (xaml_root_changed) {
+        try {
+            if (const auto xr = repeater ? repeater.XamlRoot() : XamlRoot{nullptr}) {
+                xr.Changed(xaml_root_changed);
+            }
+        } catch (...) {}
+        xaml_root_changed = {};
     }
     for (std::size_t index = 0; index < pointer_events.size(); ++index) {
         if (pointer_registered[index]) {

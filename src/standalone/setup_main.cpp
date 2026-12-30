@@ -425,6 +425,13 @@ int DoUninstall(bool silent, bool purge_data) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(void*);
+    if (const HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        if (const auto fn = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+                GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+            fn(reinterpret_cast<void*>(static_cast<std::intptr_t>(-4)));
+        }
+    }
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool uninstall = false;

@@ -10,6 +10,8 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -117,16 +119,62 @@ struct ChildWindowSize {
     HWND hwnd;
     int width;
     int height;
+    int restore_width;
+    int restore_height;
 };
 
-BOOL CALLBACK CollectChildWindowsProc(HWND child, LPARAM lparam) {
-    auto* list = reinterpret_cast<std::vector<ChildWindowSize>*>(lparam);
+struct BridgeCollectCtx {
+    HWND tray;
+    int tray_w;
+    int tray_h;
+    std::vector<ChildWindowSize> bridges;
+};
+
+void EnablePerMonitorDpiAwareness() {
+    // Permanent Win10 1703+ / Win11 ABI value for DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4).
+    // Prevents Windows cross-DPI virtualization from stretching Shell_TrayWnd's XAML island on 125%/150%+ laptops.
+    using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(void*);
+    if (const HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        if (const auto fn = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+                GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+            if (fn(reinterpret_cast<void*>(static_cast<std::intptr_t>(-4)))) {
+                return;
+            }
+        }
+    }
+    SetProcessDPIAware();
+}
+
+BOOL CALLBACK CollectBridgeWindowsProc(HWND child, LPARAM lparam) {
+    auto* ctx = reinterpret_cast<BridgeCollectCtx*>(lparam);
+    if (!ctx || GetParent(child) != ctx->tray) {
+        return TRUE;
+    }
+    wchar_t cls[96]{};
+    if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) <= 0 ||
+        CompareStringOrdinal(cls, -1, L"Windows.UI.Composition.DesktopWindowContentBridge", -1, TRUE) != CSTR_EQUAL) {
+        return TRUE;
+    }
     RECT rc{};
-    if (list && GetClientRect(child, &rc)) {
+    if (GetWindowRect(child, &rc)) {
         const int w = rc.right - rc.left;
         const int h = rc.bottom - rc.top;
         if (w > 200 && h > 16) {
-            list->push_back(ChildWindowSize{child, w, h});
+            int rw = w;
+            int rh = h;
+            if (ctx->tray_w > 200 && ctx->tray_h > 16) {
+                if (w >= ctx->tray_w - 2) {
+                    rw = ctx->tray_w;
+                } else {
+                    rw = std::min(w, ctx->tray_w);
+                }
+                if (h >= ctx->tray_h - 2) {
+                    rh = ctx->tray_h;
+                } else {
+                    rh = std::min(h, ctx->tray_h);
+                }
+            }
+            ctx->bridges.push_back(ChildWindowSize{child, w, h, rw, rh});
         }
     }
     return TRUE;
@@ -149,15 +197,18 @@ void NudgeTaskbarArrange(DWORD explorer_pid) {
     }
     Sleep(150);
     if (const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
-        std::vector<ChildWindowSize> children;
-        EnumChildWindows(tray, CollectChildWindowsProc, reinterpret_cast<LPARAM>(&children));
+        RECT tray_rc{};
+        const int tray_w = GetClientRect(tray, &tray_rc) ? (tray_rc.right - tray_rc.left) : 0;
+        const int tray_h = (tray_rc.bottom - tray_rc.top);
+        BridgeCollectCtx ctx{tray, tray_w, tray_h, {}};
+        EnumChildWindows(tray, CollectBridgeWindowsProc, reinterpret_cast<LPARAM>(&ctx));
         constexpr UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        for (const auto& c : children) {
-            SetWindowPos(c.hwnd, nullptr, 0, 0, c.width - 1, c.height, flags);
+        for (const auto& c : ctx.bridges) {
+            SetWindowPos(c.hwnd, nullptr, 0, 0, std::max(1, c.restore_width - 1), c.restore_height, flags);
         }
         Sleep(60);
-        for (const auto& c : children) {
-            SetWindowPos(c.hwnd, nullptr, 0, 0, c.width, c.height, flags);
+        for (const auto& c : ctx.bridges) {
+            SetWindowPos(c.hwnd, nullptr, 0, 0, c.restore_width, c.restore_height, flags);
         }
     }
 }
@@ -365,6 +416,7 @@ int RunHostLoop(bool once_mode) {
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+    EnablePerMonitorDpiAwareness();
     bool once_mode = false;
     for (int i = 1; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--stop") == 0) {

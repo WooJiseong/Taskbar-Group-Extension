@@ -62,6 +62,7 @@ struct Presentation {
     std::vector<LiveStockEntry> stock_entries;
     std::map<std::string, StripRect> cached_app_bounds;
     Size stock_size{};
+    double last_rasterization_scale{1.0};
     PlannedStripLayout current_layout;
     std::set<std::string> expanded_set;
     std::vector<std::string> expand_order;
@@ -79,6 +80,8 @@ struct Presentation {
     DispatcherTimer stability_timer{nullptr};
     event_token source_changed{};
     event_token layout_updated{};
+    event_token size_changed{};
+    event_token xaml_root_changed{};
     event_token timer_tick{};
     event_token refresh_tick{};
     event_token state_tick{};
@@ -140,6 +143,7 @@ struct Presentation {
     bool layout_checked{};
     bool inline_arranged{};
     bool arranging_inline{};
+    bool stock_resync_needed{};
     bool stability_scheduled{};
     bool stability_confirmed{};
 
@@ -164,6 +168,7 @@ struct Presentation {
     std::vector<std::string_view> CurrentExpandedViews() const;
     bool ReplanAndApply(bool allow_fallback_restore, bool animate = true);
     void ApplyNewSettings(SettingsSnapshot next_settings);
+    void SyncNativeGeometryDuringArrange(Size final_size);
     void ArrangeInline();
     void PositionOverlays();
     void ScheduleRefresh();

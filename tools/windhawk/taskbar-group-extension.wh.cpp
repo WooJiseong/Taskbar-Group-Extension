@@ -175,6 +175,7 @@ AttachOutcome Attach(const ItemsRepeater& repeater) {
     next->stock_entries = std::move(entries);
     next->cached_app_bounds = std::move(bounds_cache);
     next->stock_size = stock_size;
+    next->last_rasterization_scale = repeater.XamlRoot() ? repeater.XamlRoot().RasterizationScale() : 1.0;
     next->BuildInteractionController();
 
     // Validate collapsed plan before mutating XAML visual tree.
@@ -244,6 +245,32 @@ AttachOutcome Attach(const ItemsRepeater& repeater) {
                 QueueRestore(state);
             }
         });
+        state.size_changed = repeater.SizeChanged([&state](const auto&, const auto&) {
+            if (!running || state.restoring || state.pending_restore) {
+                return;
+            }
+            try {
+                state.screen_origin.reset();
+                state.stock_resync_needed = true;
+                if (!state.arranging_inline) {
+                    state.repeater.InvalidateArrange();
+                }
+            } catch (...) {}
+        });
+        if (const auto xaml_root = repeater.XamlRoot()) {
+            state.xaml_root_changed = xaml_root.Changed([&state](const auto&, const auto&) {
+                if (!running || state.restoring || state.pending_restore) {
+                    return;
+                }
+                try {
+                    state.screen_origin.reset();
+                    state.stock_resync_needed = true;
+                    if (!state.arranging_inline) {
+                        state.repeater.InvalidateArrange();
+                    }
+                } catch (...) {}
+            });
+        }
         state.layout_updated = repeater.LayoutUpdated([&state](const auto&, const auto&) {
             if (!running || state.restoring || state.pending_restore) {
                 return;
@@ -631,6 +658,7 @@ HRESULT WINAPI OnArrange(void* layout, void* context, Size final_size, Size* res
         get_abi(state->native_arranger) == layout) {
         state->arranging_inline = true;
         try {
+            state->SyncNativeGeometryDuringArrange(final_size);
             state->ArrangeInline();
         } catch (...) {
             QueueRestore(*state);
