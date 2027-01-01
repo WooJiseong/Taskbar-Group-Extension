@@ -44,6 +44,20 @@ struct SlideAnimation {
     CompositeTransform transform{nullptr};
     float from_dx{};
     float target_dx{};
+    bool animate_scale_x{};
+    float from_scale_x{1.0f};
+    float target_scale_x{1.0f};
+    bool animate_opacity{};
+    float from_opacity{1.0f};
+    float target_opacity{1.0f};
+};
+
+struct SuppressedNativeAnim {
+    UIElement element{nullptr};
+    winrt::Windows::UI::Xaml::Media::Animation::TransitionCollection transitions{nullptr};
+    winrt::Windows::UI::Composition::ImplicitAnimationCollection implicit_anims{nullptr};
+    UIElement root_child{nullptr};
+    winrt::Windows::UI::Composition::ImplicitAnimationCollection root_implicit_anims{nullptr};
 };
 
 struct Presentation {
@@ -103,6 +117,16 @@ struct Presentation {
 
     // VSync-locked quartic ease-out horizontal slide engine (0% idle CPU).
     std::map<std::string, float> last_rendered_x;
+    std::set<std::string> last_committed_expanded_groups;
+    std::vector<PlannedNativeSlot> last_arranged_slots;
+    std::vector<SuppressedNativeAnim> suppressed_native_anims;
+    bool pending_native_commit{};
+    bool pending_overlay_commit{};
+    bool pending_transition_animate{};
+    std::map<std::string, float> pending_start_dx;
+    std::set<std::string> pending_fade_in_keys;
+    std::map<std::string, float> pending_tray_from_scale;
+    std::map<std::string, float> pending_next_x;
     std::vector<SlideAnimation> active_slides;
     std::vector<UIElement> transformed_natives;
     Clock::time_point anim_start{};
@@ -183,6 +207,10 @@ struct Presentation {
     bool IsDarkTaskbar() const;
     void StyleTaskbarButton(const Button& btn, bool active_tint = false) const;
     CompositeTransform EnsureSlideTransform(const UIElement& element, bool is_native);
+    void SuppressNativeLayoutAnimations(const UIElement& element);
+    void RestoreNativeLayoutAnimations();
+    void CommitPendingNativeSlides();
+    void CommitPendingOverlaySlides();
     void UpdateRenderingLoop();
     void OnRenderFrame();
     void SyncNativeButtonBounds();

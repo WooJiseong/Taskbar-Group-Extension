@@ -22,6 +22,278 @@ CompositeTransform Presentation::EnsureSlideTransform(const UIElement& element, 
     return tr;
 }
 
+void Presentation::SuppressNativeLayoutAnimations(const UIElement& element) {
+    if (!element) {
+        return;
+    }
+    try {
+        const bool already = std::ranges::any_of(suppressed_native_anims,
+            [&element](const SuppressedNativeAnim& item) { return item.element == element; });
+        if (!already) {
+            SuppressedNativeAnim rec;
+            rec.element = element;
+            if (const auto tr = element.Transitions(); tr && tr.Size() > 0) {
+                rec.transitions = tr;
+                element.Transitions(nullptr);
+            }
+            if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
+                if (const auto im = vis.ImplicitAnimations()) {
+                    rec.implicit_anims = im;
+                    vis.ImplicitAnimations(nullptr);
+                }
+            }
+            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetImplicitShowAnimation(element, nullptr);
+            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetImplicitHideAnimation(element, nullptr);
+            if (VisualTreeHelper::GetChildrenCount(element) > 0) {
+                if (const auto child = VisualTreeHelper::GetChild(element, 0).try_as<UIElement>()) {
+                    if (const auto cvis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child)) {
+                        if (const auto cim = cvis.ImplicitAnimations()) {
+                            if (cim.HasKey(L"Offset") || cim.HasKey(L"Translation") || cim.HasKey(L"Opacity")) {
+                                rec.root_child = child;
+                                rec.root_implicit_anims = cim;
+                                cvis.ImplicitAnimations(nullptr);
+                            }
+                        }
+                    }
+                }
+            }
+            suppressed_native_anims.push_back(std::move(rec));
+        }
+
+        // Stop any native DirectComposition offset/opacity animations that Taskbar.View.dll
+        // may have re-armed or explicitly triggered during original_arrange.
+        if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
+            if (vis.ImplicitAnimations()) {
+                vis.ImplicitAnimations(nullptr);
+            }
+            vis.StopAnimation(L"Offset");
+            vis.StopAnimation(L"Opacity");
+            vis.StopAnimation(L"Translation");
+        }
+        if (VisualTreeHelper::GetChildrenCount(element) > 0) {
+            if (const auto child = VisualTreeHelper::GetChild(element, 0).try_as<UIElement>()) {
+                if (const auto cvis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child)) {
+                    cvis.StopAnimation(L"Offset");
+                    cvis.StopAnimation(L"Translation");
+                }
+            }
+        }
+    } catch (...) {}
+}
+
+void Presentation::RestoreNativeLayoutAnimations() {
+    for (auto& rec : suppressed_native_anims) {
+        try {
+            if (rec.element) {
+                if (rec.transitions) {
+                    rec.element.Transitions(rec.transitions);
+                }
+                if (rec.implicit_anims) {
+                    if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(rec.element)) {
+                        vis.ImplicitAnimations(rec.implicit_anims);
+                    }
+                }
+            }
+            if (rec.root_child && rec.root_implicit_anims) {
+                if (const auto cvis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(rec.root_child)) {
+                    cvis.ImplicitAnimations(rec.root_implicit_anims);
+                }
+            }
+        } catch (...) {}
+    }
+    suppressed_native_anims.clear();
+}
+
+void Presentation::CommitPendingNativeSlides() {
+    if (!pending_native_commit) {
+        return;
+    }
+    pending_native_commit = false;
+    if (drag_controller.Active()) {
+        return;
+    }
+
+    active_slides.clear();
+    for (const auto& el : transformed_natives) {
+        if (!el || el == dragged_element) {
+            continue;
+        }
+        if (const auto tr = el.RenderTransform().try_as<CompositeTransform>()) {
+            tr.TranslateX(0.0);
+        }
+    }
+
+    if (!pending_transition_animate) {
+        return;
+    }
+
+    if (const auto view = repeater ? repeater.ItemsSourceView() : ItemsSourceView{nullptr}) {
+        for (int idx = 0; idx < view.Count(); ++idx) {
+            const auto el = repeater.TryGetElement(idx);
+            if (!el || el == dragged_element) {
+                continue;
+            }
+            const auto aumid = ExtractAppId(el);
+            if (aumid.empty()) {
+                continue;
+            }
+            const std::string key = "A:" + aumid;
+            const auto dx_it = pending_start_dx.find(key);
+            const float dx = dx_it != pending_start_dx.end() ? dx_it->second : 0.0f;
+            const bool fade_in = pending_fade_in_keys.contains(key);
+            if (std::abs(dx) < 0.5f && !fade_in) {
+                continue;
+            }
+            auto tr = EnsureSlideTransform(el, true);
+            tr.TranslateX(dx);
+            if (fade_in) {
+                el.Opacity(0.0);
+            }
+            active_slides.push_back({
+                el, tr, dx, 0.0f,
+                false, 1.0f, 1.0f,
+                fade_in, fade_in ? 0.0f : 1.0f, 1.0f,
+            });
+        }
+    }
+}
+
+void Presentation::CommitPendingOverlaySlides() {
+    if (!pending_overlay_commit) {
+        return;
+    }
+    pending_overlay_commit = false;
+    last_rendered_x = std::move(pending_next_x);
+    last_committed_expanded_groups.clear();
+    for (const auto& g : current_layout.groups) {
+        if (!g.member_bounds.empty()) {
+            last_committed_expanded_groups.insert(g.group_id);
+        }
+    }
+
+    if (!drag_controller.Active()) {
+        for (const auto& [gid, gv] : group_visuals) {
+            if (gv.button) {
+                if (const auto tr = gv.button.RenderTransform().try_as<CompositeTransform>()) {
+                    tr.TranslateX(0.0);
+                }
+            }
+            if (gv.tray) {
+                if (const auto tr = gv.tray.RenderTransform().try_as<CompositeTransform>()) {
+                    tr.TranslateX(0.0);
+                    tr.ScaleX(1.0);
+                }
+            }
+            if (gv.tray_divider) {
+                if (const auto tr = gv.tray_divider.RenderTransform().try_as<CompositeTransform>()) {
+                    tr.TranslateX(0.0);
+                }
+                if (gv.tray_divider.Opacity() < 0.99) {
+                    gv.tray_divider.Opacity(1.0);
+                }
+            }
+        }
+        for (const auto& [aid, dv] : dormant_visuals) {
+            if (dv.button) {
+                if (const auto tr = dv.button.RenderTransform().try_as<CompositeTransform>()) {
+                    tr.TranslateX(0.0);
+                }
+                if (dv.button.Visibility() == Visibility::Visible && dv.button.Opacity() < 0.99) {
+                    dv.button.Opacity(1.0);
+                }
+            }
+        }
+
+        if (pending_transition_animate) {
+            for (const auto& g : current_layout.groups) {
+                const auto gv_it = group_visuals.find(g.group_id);
+                if (gv_it == group_visuals.end()) {
+                    continue;
+                }
+                auto& gv = gv_it->second;
+                const auto dx_it = pending_start_dx.find("G:" + g.group_id);
+                const float dx = dx_it != pending_start_dx.end() ? dx_it->second : 0.0f;
+                const auto tray_it = pending_tray_from_scale.find(g.group_id);
+                const bool animate_tray = tray_it != pending_tray_from_scale.end();
+                const float from_scale = animate_tray ? tray_it->second : 1.0f;
+
+                if (std::abs(dx) >= 0.5f && gv.button && gv.button != dragged_element &&
+                    gv.button.Visibility() == Visibility::Visible) {
+                    auto tr = EnsureSlideTransform(gv.button, false);
+                    tr.TranslateX(dx);
+                    active_slides.push_back({gv.button, tr, dx, 0.0f});
+                }
+                if (gv.tray && gv.tray.Visibility() == Visibility::Visible &&
+                    (std::abs(dx) >= 0.5f || animate_tray)) {
+                    auto tr = EnsureSlideTransform(gv.tray, false);
+                    gv.tray.RenderTransformOrigin({0.0, 0.5});
+                    tr.TranslateX(dx);
+                    if (animate_tray) {
+                        tr.ScaleX(from_scale);
+                    }
+                    active_slides.push_back({
+                        gv.tray, tr, dx, 0.0f,
+                        animate_tray, from_scale, 1.0f,
+                        false, 1.0f, 1.0f,
+                    });
+                }
+                if (gv.tray_divider && gv.tray_divider.Visibility() == Visibility::Visible &&
+                    (std::abs(dx) >= 0.5f || animate_tray)) {
+                    auto tr = EnsureSlideTransform(gv.tray_divider, false);
+                    tr.TranslateX(dx);
+                    if (animate_tray) {
+                        gv.tray_divider.Opacity(0.0);
+                    }
+                    active_slides.push_back({
+                        gv.tray_divider, tr, dx, 0.0f,
+                        false, 1.0f, 1.0f,
+                        animate_tray, animate_tray ? 0.0f : 1.0f, 1.0f,
+                    });
+                }
+            }
+            for (const auto& d : current_layout.dormant_buttons) {
+                const auto dv_it = dormant_visuals.find(d.app_id);
+                if (dv_it == dormant_visuals.end() || !dv_it->second.button ||
+                    dv_it->second.button == dragged_element ||
+                    dv_it->second.button.Visibility() != Visibility::Visible) {
+                    continue;
+                }
+                const std::string key = "D:" + d.app_id;
+                const auto dx_it = pending_start_dx.find(key);
+                const float dx = dx_it != pending_start_dx.end() ? dx_it->second : 0.0f;
+                const bool fade_in = pending_fade_in_keys.contains(key);
+                if (std::abs(dx) < 0.5f && !fade_in) {
+                    continue;
+                }
+                auto tr = EnsureSlideTransform(dv_it->second.button, false);
+                tr.TranslateX(dx);
+                if (fade_in) {
+                    dv_it->second.button.Opacity(0.0);
+                }
+                active_slides.push_back({
+                    dv_it->second.button, tr, dx, 0.0f,
+                    false, 1.0f, 1.0f,
+                    fade_in, fade_in ? 0.0f : 1.0f, 1.0f,
+                });
+            }
+        }
+
+        if (!active_slides.empty()) {
+            anim_start = Clock::now();
+            anim_duration = std::clamp(
+                settings.interaction.animation + Milliseconds{15},
+                Milliseconds{150},
+                Milliseconds{210});
+        }
+    }
+
+    pending_start_dx.clear();
+    pending_fade_in_keys.clear();
+    pending_tray_from_scale.clear();
+    pending_transition_animate = false;
+    UpdateRenderingLoop();
+}
+
 void SetHighResTimerPeriod(bool enable) {
     using TimePeriodFn = UINT(WINAPI*)(UINT);
     static const auto winmm = LoadLibraryW(L"winmm.dll");
@@ -274,6 +546,14 @@ void Presentation::TickSlideAnimation() {
             if (slide.transform) {
                 const double x = slide.from_dx + (slide.target_dx - slide.from_dx) * ease;
                 slide.transform.TranslateX(x);
+                if (slide.animate_scale_x) {
+                    const double sx = slide.from_scale_x + (slide.target_scale_x - slide.from_scale_x) * ease;
+                    slide.transform.ScaleX(sx);
+                }
+            }
+            if (slide.animate_opacity && slide.element) {
+                const double op = slide.from_opacity + (slide.target_opacity - slide.from_opacity) * ease;
+                slide.element.Opacity(op);
             }
         } catch (...) {}
     }
@@ -288,6 +568,13 @@ void Presentation::TickSlideAnimation() {
 
 void Presentation::ClearAllSlideTransforms() {
     active_slides.clear();
+    pending_native_commit = false;
+    pending_overlay_commit = false;
+    pending_transition_animate = false;
+    pending_start_dx.clear();
+    pending_fade_in_keys.clear();
+    pending_tray_from_scale.clear();
+    pending_next_x.clear();
     UpdateRenderingLoop();
     if (dragged_element) {
         try {
@@ -308,9 +595,11 @@ void Presentation::ClearAllSlideTransforms() {
             }
             if (gv.tray) {
                 gv.tray.RenderTransform(nullptr);
+                gv.tray.RenderTransformOrigin({0.0, 0.0});
             }
             if (gv.tray_divider) {
                 gv.tray_divider.RenderTransform(nullptr);
+                gv.tray_divider.Opacity(1.0);
             }
         } catch (...) {}
     }
@@ -319,6 +608,7 @@ void Presentation::ClearAllSlideTransforms() {
             if (dv.button) {
                 dv.button.RenderTransform(nullptr);
                 dv.button.RenderTransformOrigin({0.0, 0.0});
+                dv.button.Opacity(1.0);
             }
         } catch (...) {}
     }
@@ -332,4 +622,3 @@ void Presentation::ClearAllSlideTransforms() {
     }
     transformed_natives.clear();
 }
-
