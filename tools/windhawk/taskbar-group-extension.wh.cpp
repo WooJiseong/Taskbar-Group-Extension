@@ -188,7 +188,7 @@ AttachOutcome Attach(const ItemsRepeater& repeater) {
 
     next->timer = DispatcherTimer();
     next->refresh_timer = DispatcherTimer();
-    next->refresh_timer.Interval(Milliseconds{220});
+    next->refresh_timer.Interval(Milliseconds{100});
     next->state_timer = DispatcherTimer();
     next->state_timer.Interval(Milliseconds{80});
     next->frame_timer = DispatcherTimer();

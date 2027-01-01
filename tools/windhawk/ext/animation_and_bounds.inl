@@ -60,8 +60,10 @@ void Presentation::SuppressNativeLayoutAnimations(const UIElement& element) {
             suppressed_native_anims.push_back(std::move(rec));
         }
 
-        // Stop any native DirectComposition offset/opacity animations that Taskbar.View.dll
-        // may have re-armed or explicitly triggered during original_arrange.
+        // Stop any native DirectComposition offset/opacity/translation animations that
+        // Taskbar.View.dll may have re-armed or explicitly triggered during original_arrange,
+        // and reset Translation back to {0, 0, 0} so stopping an active animation never
+        // leaves an element frozen at an intermediate animated offset.
         if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
             if (vis.ImplicitAnimations()) {
                 vis.ImplicitAnimations(nullptr);
@@ -69,13 +71,39 @@ void Presentation::SuppressNativeLayoutAnimations(const UIElement& element) {
             vis.StopAnimation(L"Offset");
             vis.StopAnimation(L"Opacity");
             vis.StopAnimation(L"Translation");
+            winrt::Windows::Foundation::Numerics::float3 tr_val{};
+            if (vis.Properties().TryGetVector3(L"Translation", tr_val) ==
+                winrt::Windows::UI::Composition::CompositionGetValueStatus::Succeeded) {
+                if (std::abs(tr_val.x) > 0.01f || std::abs(tr_val.y) > 0.01f || std::abs(tr_val.z) > 0.01f) {
+                    vis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
+                }
+            }
         }
+        try {
+            const auto el_tr = element.Translation();
+            if (std::abs(el_tr.x) > 0.01f || std::abs(el_tr.y) > 0.01f || std::abs(el_tr.z) > 0.01f) {
+                element.Translation({0.0f, 0.0f, 0.0f});
+            }
+        } catch (...) {}
         if (VisualTreeHelper::GetChildrenCount(element) > 0) {
             if (const auto child = VisualTreeHelper::GetChild(element, 0).try_as<UIElement>()) {
                 if (const auto cvis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child)) {
                     cvis.StopAnimation(L"Offset");
                     cvis.StopAnimation(L"Translation");
+                    winrt::Windows::Foundation::Numerics::float3 ctr_val{};
+                    if (cvis.Properties().TryGetVector3(L"Translation", ctr_val) ==
+                        winrt::Windows::UI::Composition::CompositionGetValueStatus::Succeeded) {
+                        if (std::abs(ctr_val.x) > 0.01f || std::abs(ctr_val.y) > 0.01f || std::abs(ctr_val.z) > 0.01f) {
+                            cvis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
+                        }
+                    }
                 }
+                try {
+                    const auto child_tr = child.Translation();
+                    if (std::abs(child_tr.x) > 0.01f || std::abs(child_tr.y) > 0.01f || std::abs(child_tr.z) > 0.01f) {
+                        child.Translation({0.0f, 0.0f, 0.0f});
+                    }
+                } catch (...) {}
             }
         }
     } catch (...) {}
@@ -133,11 +161,12 @@ void Presentation::CommitPendingNativeSlides() {
             if (!el || el == dragged_element) {
                 continue;
             }
+            const auto model = view.GetAt(idx);
             const auto aumid = ExtractAppId(el);
-            if (aumid.empty()) {
+            const std::string key = NativeItemSlideKey(model, aumid);
+            if (key.empty()) {
                 continue;
             }
-            const std::string key = "A:" + aumid;
             const auto dx_it = pending_start_dx.find(key);
             const float dx = dx_it != pending_start_dx.end() ? dx_it->second : 0.0f;
             const bool fade_in = pending_fade_in_keys.contains(key);
