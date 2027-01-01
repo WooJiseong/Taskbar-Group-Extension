@@ -953,6 +953,7 @@ void Presentation::Restore() {
     last_preview_signature.reset();
     drag_protected_groups.clear();
     ClearAllSlideTransforms();
+    RestoreNativeLayoutAnimations();
     if (drag_indicator && frame) {
         auto children = frame.Children();
         std::uint32_t idx{};
