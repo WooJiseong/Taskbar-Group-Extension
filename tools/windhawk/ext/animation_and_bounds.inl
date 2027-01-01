@@ -69,14 +69,16 @@ void Presentation::SuppressNativeLayoutAnimations(const UIElement& element) {
                 vis.ImplicitAnimations(nullptr);
             }
             vis.StopAnimation(L"Offset");
+            vis.StopAnimation(L"Offset.X");
+            vis.StopAnimation(L"Offset.Y");
             vis.StopAnimation(L"Opacity");
             vis.StopAnimation(L"Translation");
+            vis.StopAnimation(L"Translation.X");
+            vis.StopAnimation(L"Translation.Y");
             winrt::Windows::Foundation::Numerics::float3 tr_val{};
             if (vis.Properties().TryGetVector3(L"Translation", tr_val) ==
                 winrt::Windows::UI::Composition::CompositionGetValueStatus::Succeeded) {
-                if (std::abs(tr_val.x) > 0.01f || std::abs(tr_val.y) > 0.01f || std::abs(tr_val.z) > 0.01f) {
-                    vis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
-                }
+                vis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
             }
         }
         try {
@@ -89,13 +91,15 @@ void Presentation::SuppressNativeLayoutAnimations(const UIElement& element) {
             if (const auto child = VisualTreeHelper::GetChild(element, 0).try_as<UIElement>()) {
                 if (const auto cvis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child)) {
                     cvis.StopAnimation(L"Offset");
+                    cvis.StopAnimation(L"Offset.X");
+                    cvis.StopAnimation(L"Offset.Y");
                     cvis.StopAnimation(L"Translation");
+                    cvis.StopAnimation(L"Translation.X");
+                    cvis.StopAnimation(L"Translation.Y");
                     winrt::Windows::Foundation::Numerics::float3 ctr_val{};
                     if (cvis.Properties().TryGetVector3(L"Translation", ctr_val) ==
                         winrt::Windows::UI::Composition::CompositionGetValueStatus::Succeeded) {
-                        if (std::abs(ctr_val.x) > 0.01f || std::abs(ctr_val.y) > 0.01f || std::abs(ctr_val.z) > 0.01f) {
-                            cvis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
-                        }
+                        cvis.Properties().InsertVector3(L"Translation", {0.0f, 0.0f, 0.0f});
                     }
                 }
                 try {
