@@ -1422,56 +1422,72 @@ bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
 
     current_layout = std::move(*plan);
 
-    // Update dormant buttons visibility and dimensions.
-    std::map<std::string_view, const PlannedDormantButton*> active_dormant;
-    for (const auto& d : current_layout.dormant_buttons) {
-        active_dormant.emplace(d.app_id, &d);
-    }
-    for (auto& [app_id, dv] : dormant_visuals) {
-        if (const auto it = active_dormant.find(app_id); it != active_dormant.end()) {
-            dv.button.Width(it->second->bounds.width);
-            dv.button.Height(it->second->bounds.height);
-            if (dv.button.Visibility() != Visibility::Visible) {
-                dv.button.Visibility(Visibility::Visible);
-            }
-        } else if (dv.button.Visibility() != Visibility::Collapsed) {
-            dv.button.Visibility(Visibility::Collapsed);
-        }
-    }
-
-    // Update group button dimensions (visibility enabled once arranged).
-    std::map<std::string_view, const PlannedGroupButton*> active_groups;
+    // Map each app_key belonging to an expanded group to its group's resting X
+    // so newly revealed member icons fan out smoothly from behind their group icon.
+    std::map<std::string_view, float> expanded_group_x_by_id;
+    std::map<std::string_view, float> expanded_group_x_by_app_key;
     for (const auto& g : current_layout.groups) {
-        active_groups.emplace(g.group_id, &g);
-    }
-    for (auto& [gid, gv] : group_visuals) {
-        if (const auto it = active_groups.find(gid); it != active_groups.end()) {
-            gv.button.Width(it->second->bounds.width);
-            gv.button.Height(it->second->bounds.height);
-            StyleTaskbarButton(gv.button, expanded_set.contains(gid) || gv.last_presentation.activity == Activity::active);
-        } else if (gv.button.Visibility() != Visibility::Collapsed) {
-            gv.button.Visibility(Visibility::Collapsed);
+        if (g.member_bounds.empty()) {
+            continue;
+        }
+        expanded_group_x_by_id.emplace(g.group_id, g.bounds.x);
+        const auto cfg = std::ranges::find(settings.groups, g.group_id, &ConfiguredGroup::id);
+        if (cfg == settings.groups.end()) {
+            continue;
+        }
+        for (const auto& cid : cfg->children) {
+            const auto app = std::ranges::find(settings.apps, cid, &ConfiguredApp::id);
+            if (app != settings.apps.end()) {
+                expanded_group_x_by_app_key.emplace(app->app_user_model_id, g.bounds.x);
+            }
         }
     }
 
-    // Record new resting X positions and start cubic ease-out slide for moved items.
+    // Record new resting X positions and compute Fluent slide deltas, member fan-out,
+    // and tray scale-in without mutating visual transforms before ArrangeInline commits.
     std::map<std::string, float> next_x;
     std::map<std::string, float> start_dx_map;
+    std::set<std::string> fade_in_keys;
+    std::map<std::string, float> tray_from_scale;
+    const bool will_animate = applied && animate && !drag_controller.Active() &&
+        settings.interaction.animation.count() > 0;
+
     for (const auto& g : current_layout.groups) {
         const std::string key = "G:" + g.group_id;
         next_x[key] = g.bounds.x;
-        if (applied && !drag_controller.Active()) {
-            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end() && std::abs(it->second - g.bounds.x) >= 1.0f) {
+        if (will_animate) {
+            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end() &&
+                std::abs(it->second - g.bounds.x) >= 1.0f) {
                 start_dx_map[key] = it->second - g.bounds.x;
+            }
+            if (!g.member_bounds.empty() && !last_committed_expanded_groups.contains(g.group_id)) {
+                float right_edge = g.bounds.x + g.bounds.width;
+                for (const auto& mb : g.member_bounds) {
+                    right_edge = std::max(right_edge, mb.x + mb.width);
+                }
+                if (g.overflowed && g.scroll_right_bounds.width > 0) {
+                    right_edge = std::max(right_edge, g.scroll_right_bounds.x + g.scroll_right_bounds.width);
+                }
+                const float tray_w = (right_edge - g.bounds.x) + 4.0f;
+                const float ratio = std::clamp((g.bounds.width + 2.0f) / std::max(1.0f, tray_w), 0.12f, 1.0f);
+                if (ratio < 0.98f) {
+                    tray_from_scale[g.group_id] = ratio;
+                }
             }
         }
     }
     for (const auto& d : current_layout.dormant_buttons) {
         const std::string key = "D:" + d.app_id;
         next_x[key] = d.bounds.x;
-        if (applied && !drag_controller.Active()) {
-            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end() && std::abs(it->second - d.bounds.x) >= 1.0f) {
-                start_dx_map[key] = it->second - d.bounds.x;
+        if (will_animate) {
+            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end()) {
+                if (std::abs(it->second - d.bounds.x) >= 1.0f) {
+                    start_dx_map[key] = it->second - d.bounds.x;
+                }
+            } else if (const auto git = expanded_group_x_by_id.find(d.group_id);
+                       git != expanded_group_x_by_id.end()) {
+                start_dx_map[key] = git->second - d.bounds.x;
+                fade_in_keys.insert(key);
             }
         }
     }
@@ -1483,99 +1499,42 @@ bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
         }
         const std::string key = "A:" + key_raw;
         next_x[key] = slot.bounds.x;
-        if (applied && !drag_controller.Active()) {
-            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end() && std::abs(it->second - slot.bounds.x) >= 1.0f) {
-                start_dx_map[key] = it->second - slot.bounds.x;
+        if (will_animate) {
+            if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end()) {
+                if (std::abs(it->second - slot.bounds.x) >= 1.0f) {
+                    start_dx_map[key] = it->second - slot.bounds.x;
+                }
+            } else if (slot.in_expanded_group) {
+                if (const auto git = expanded_group_x_by_app_key.find(key_raw);
+                    git != expanded_group_x_by_app_key.end()) {
+                    start_dx_map[key] = git->second - slot.bounds.x;
+                    fade_in_keys.insert(key);
+                }
             }
         }
     }
-    last_rendered_x = std::move(next_x);
 
-    if (applied) {
-        if (!drag_controller.Active()) {
-            active_slides.clear();
-            for (const auto& [gid, gv] : group_visuals) {
-                if (const auto tr = gv.button.RenderTransform().try_as<CompositeTransform>()) {
-                    tr.TranslateX(0.0);
-                }
-                if (gv.tray) {
-                    if (const auto tr = gv.tray.RenderTransform().try_as<CompositeTransform>()) {
-                        tr.TranslateX(0.0);
-                    }
-                }
-                if (gv.tray_divider) {
-                    if (const auto tr = gv.tray_divider.RenderTransform().try_as<CompositeTransform>()) {
-                        tr.TranslateX(0.0);
-                    }
-                }
-            }
-            for (const auto& [aid, dv] : dormant_visuals) {
-                if (const auto tr = dv.button.RenderTransform().try_as<CompositeTransform>()) {
-                    tr.TranslateX(0.0);
-                }
-            }
-            for (const auto& el : transformed_natives) {
-                if (const auto tr = el.RenderTransform().try_as<CompositeTransform>()) {
-                    tr.TranslateX(0.0);
-                }
+    if (!applied) {
+        last_rendered_x = std::move(next_x);
+        last_committed_expanded_groups.clear();
+        for (const auto& g : current_layout.groups) {
+            if (!g.member_bounds.empty()) {
+                last_committed_expanded_groups.insert(g.group_id);
             }
         }
-        bounds_sync_needed = true;
-        if (!arranging_inline) {
-            PositionOverlays();
-            repeater.InvalidateArrange();
-        }
-        if (animate && !start_dx_map.empty() && !drag_controller.Active()) {
-            const auto add_slide = [&](const UIElement& el, bool is_native, float dx) {
-                if (!el || el == dragged_element) {
-                    return;
-                }
-                auto tr = EnsureSlideTransform(el, is_native);
-                tr.TranslateX(dx);
-                active_slides.push_back({el, tr, dx, 0.0f});
-            };
-            for (const auto& g : current_layout.groups) {
-                if (const auto it = start_dx_map.find("G:" + g.group_id); it != start_dx_map.end()) {
-                    if (const auto gv = group_visuals.find(g.group_id); gv != group_visuals.end()) {
-                        add_slide(gv->second.button, false, it->second);
-                        if (gv->second.tray && gv->second.tray.Visibility() == Visibility::Visible) {
-                            add_slide(gv->second.tray, false, it->second);
-                        }
-                        if (gv->second.tray_divider && gv->second.tray_divider.Visibility() == Visibility::Visible) {
-                            add_slide(gv->second.tray_divider, false, it->second);
-                        }
-                    }
-                }
-            }
-            for (const auto& d : current_layout.dormant_buttons) {
-                if (const auto it = start_dx_map.find("D:" + d.app_id); it != start_dx_map.end()) {
-                    if (const auto dv = dormant_visuals.find(d.app_id); dv != dormant_visuals.end()) {
-                        add_slide(dv->second.button, false, it->second);
-                    }
-                }
-            }
-            const auto view = repeater.ItemsSourceView();
-            if (view) {
-                for (int idx = 0; idx < view.Count(); ++idx) {
-                    const auto el = repeater.TryGetElement(idx);
-                    const auto aumid = ExtractAppId(el);
-                    if (aumid.empty()) {
-                        continue;
-                    }
-                    if (const auto it = start_dx_map.find("A:" + aumid); it != start_dx_map.end()) {
-                        add_slide(el, true, it->second);
-                    }
-                }
-            }
-            if (!active_slides.empty()) {
-                anim_start = Clock::now();
-                anim_duration = std::clamp(
-                    settings.interaction.animation + Milliseconds{15},
-                    Milliseconds{150},
-                    Milliseconds{210});
-            }
-        }
-        UpdateRenderingLoop();
+        return true;
+    }
+
+    pending_next_x = std::move(next_x);
+    pending_start_dx = std::move(start_dx_map);
+    pending_fade_in_keys = std::move(fade_in_keys);
+    pending_tray_from_scale = std::move(tray_from_scale);
+    pending_transition_animate = will_animate;
+    pending_native_commit = true;
+    pending_overlay_commit = true;
+    bounds_sync_needed = true;
+    if (!arranging_inline) {
+        repeater.InvalidateArrange();
     }
     return true;
 }
@@ -1642,14 +1601,25 @@ void Presentation::SyncNativeGeometryDuringArrange(Size final_size) {
         }
         const StripRect fresh{slot.X, slot.Y, slot.Width, slot.Height};
         const auto slot_index = static_cast<std::size_t>(entry_it - stock_entries.begin());
-        if (!force_capture && slot_index < current_layout.native_slots.size()) {
-            const auto& applied_slot = current_layout.native_slots[slot_index];
-            if (!applied_slot.hide &&
-                std::abs(applied_slot.bounds.x - fresh.x) <= 0.5f &&
-                std::abs(applied_slot.bounds.y - fresh.y) <= 0.5f) {
-                // Element still holds our own previous inline arrange slot (original_arrange skipped it).
-                continue;
+        const auto matches_inline_slot = [&](const std::vector<PlannedNativeSlot>& slots) {
+            if (slot_index >= slots.size()) {
+                return false;
             }
+            const auto& s = slots[slot_index];
+            if (s.hide) {
+                return false;
+            }
+            float expected_x = s.bounds.x;
+            if (s.in_expanded_group && entry_it->item.bounds.width > 0) {
+                expected_x = s.bounds.x - (entry_it->item.bounds.width - s.bounds.width) * 0.5f;
+            }
+            return std::abs(expected_x - fresh.x) <= 0.5f &&
+                std::abs(s.bounds.y - fresh.y) <= 0.5f;
+        };
+        if (!force_capture &&
+            (matches_inline_slot(current_layout.native_slots) || matches_inline_slot(last_arranged_slots))) {
+            // Element still holds our own previous or current inline arrange slot (original_arrange skipped it).
+            continue;
         }
         const auto& prev = entry_it->item.bounds;
         if (std::abs(prev.x - fresh.x) > 0.5f ||
@@ -1703,10 +1673,17 @@ void Presentation::ArrangeInline() {
             continue;
         }
         const auto& slot = current_layout.native_slots[slot_index];
+        const bool is_task_button = get_class_name(element) == L"Taskbar.TaskListButton";
+        if (is_task_button) {
+            SuppressNativeLayoutAnimations(element);
+        }
         if (slot.hide) {
             const auto size = element.RenderSize();
             element.Opacity(0.0);
             element.IsHitTestVisible(false);
+            if (const auto tr = element.RenderTransform().try_as<CompositeTransform>()) {
+                tr.TranslateX(0.0);
+            }
             element.Arrange({-stock_size.Width, -stock_size.Height, size.Width, size.Height});
         } else if (slot.bounds.width > 0 && slot.bounds.height > 0) {
             if (element != dragged_element && element.Opacity() < 0.99) {
@@ -1734,8 +1711,21 @@ void Presentation::ArrangeInline() {
                 }
             }
         }
+        if (is_task_button) {
+            try {
+                if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
+                    vis.StopAnimation(L"Offset");
+                    vis.StopAnimation(L"Opacity");
+                    vis.StopAnimation(L"Translation");
+                }
+            } catch (...) {}
+        }
     }
+    last_arranged_slots = current_layout.native_slots;
     inline_arranged = true;
+    if (pending_native_commit) {
+        CommitPendingNativeSlides();
+    }
 }
 
 void Presentation::PositionOverlays() {
@@ -1761,9 +1751,17 @@ void Presentation::PositionOverlays() {
         return false;
     };
     bool moved_any = false;
+    std::set<std::string_view> active_group_ids;
     for (const auto& g : current_layout.groups) {
+        active_group_ids.insert(g.group_id);
         if (const auto it = group_visuals.find(g.group_id); it != group_visuals.end()) {
             auto& gv = it->second;
+            if (!(std::abs(gv.button.Width() - g.bounds.width) <= 0.1)) {
+                gv.button.Width(g.bounds.width);
+            }
+            if (!(std::abs(gv.button.Height() - g.bounds.height) <= 0.1)) {
+                gv.button.Height(g.bounds.height);
+            }
             moved_any |= place(gv.button, g.bounds);
             if (inline_arranged && gv.button.Visibility() != Visibility::Visible) {
                 gv.button.Visibility(Visibility::Visible);
@@ -1832,11 +1830,45 @@ void Presentation::PositionOverlays() {
             }
         }
     }
+    for (auto& [gid, gv] : group_visuals) {
+        if (active_group_ids.contains(gid)) {
+            continue;
+        }
+        if (gv.button && gv.button.Visibility() != Visibility::Collapsed) {
+            gv.button.Visibility(Visibility::Collapsed);
+        }
+        if (gv.tray && gv.tray.Visibility() != Visibility::Collapsed) {
+            gv.tray.Visibility(Visibility::Collapsed);
+        }
+        if (gv.tray_divider && gv.tray_divider.Visibility() != Visibility::Collapsed) {
+            gv.tray_divider.Visibility(Visibility::Collapsed);
+        }
+        if (gv.scroll_left_btn && gv.scroll_left_btn.Visibility() != Visibility::Collapsed) {
+            gv.scroll_left_btn.Visibility(Visibility::Collapsed);
+        }
+        if (gv.scroll_right_btn && gv.scroll_right_btn.Visibility() != Visibility::Collapsed) {
+            gv.scroll_right_btn.Visibility(Visibility::Collapsed);
+        }
+    }
+    std::map<std::string_view, const PlannedDormantButton*> active_dormant;
     for (const auto& d : current_layout.dormant_buttons) {
-        if (const auto it = dormant_visuals.find(d.app_id); it != dormant_visuals.end()) {
-            if (it->second.button.Visibility() == Visibility::Visible) {
-                place(it->second.button, d.bounds);
+        active_dormant.emplace(d.app_id, &d);
+    }
+    for (auto& [aid, dv] : dormant_visuals) {
+        if (const auto it = active_dormant.find(aid); it != active_dormant.end()) {
+            const auto& d = *it->second;
+            if (!(std::abs(dv.button.Width() - d.bounds.width) <= 0.1)) {
+                dv.button.Width(d.bounds.width);
             }
+            if (!(std::abs(dv.button.Height() - d.bounds.height) <= 0.1)) {
+                dv.button.Height(d.bounds.height);
+            }
+            place(dv.button, d.bounds);
+            if (inline_arranged && dv.button.Visibility() != Visibility::Visible) {
+                dv.button.Visibility(Visibility::Visible);
+            }
+        } else if (dv.button && dv.button.Visibility() != Visibility::Collapsed) {
+            dv.button.Visibility(Visibility::Collapsed);
         }
     }
 }
@@ -2109,7 +2141,9 @@ void Presentation::UpdateGroupIndicators() {
         auto& gv = it->second;
         const bool is_expanded = expanded_set.contains(group.id);
         const bool dark = IsDarkTaskbar();
-        const bool tray_visible = gv.tray && gv.tray.Visibility() == Visibility::Visible;
+        const bool tray_visible = std::ranges::any_of(current_layout.groups, [&](const PlannedGroupButton& pg) {
+            return pg.group_id == group.id && !pg.member_bounds.empty();
+        });
 
         // Always sync F02 badge dot visibility when expansion state changes (dot shown when collapsed).
         if (gv.badge_dot) {
