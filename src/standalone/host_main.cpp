@@ -7,6 +7,7 @@
 #include "standalone/symbol_resolver.h"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
@@ -281,6 +282,29 @@ bool SetAutostart(bool enable) {
     return st == ERROR_SUCCESS;
 }
 
+void WriteCliOutput(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    const DWORD len = static_cast<DWORD>(text.size());
+    const HANDLE std_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (std_out && std_out != INVALID_HANDLE_VALUE && GetFileType(std_out) != FILE_TYPE_UNKNOWN) {
+        DWORD written = 0;
+        WriteFile(std_out, text.data(), len, &written, nullptr);
+        return;
+    }
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        const HANDLE con_out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, 0, nullptr);
+        if (con_out != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(con_out, text.data(), len, &written, nullptr);
+            CloseHandle(con_out);
+        }
+        FreeConsole();
+    }
+}
+
 int PrintStatusJson() {
     const DWORD pid = FindDesktopExplorerPid();
     const bool host_running = [&]() {
@@ -310,7 +334,9 @@ int PrintStatusJson() {
             CloseHandle(ev);
         }
     }
-    std::printf(
+    char buf[384]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf),
         "{\"hostRunning\":%s,\"explorerPid\":%lu,\"dllLoaded\":%s,\"extensionReady\":%s,\"taskbarViewLoaded\":%s,\"symbolCacheReady\":%s}\n",
         host_running ? "true" : "false",
         static_cast<unsigned long>(pid),
@@ -318,6 +344,9 @@ int PrintStatusJson() {
         ready_event ? "true" : "false",
         tv_loaded ? "true" : "false",
         sym_ready ? "true" : "false");
+    if (n > 0) {
+        WriteCliOutput(std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1)))));
+    }
     return 0;
 }
 
@@ -325,21 +354,27 @@ int RunResolveSymbolsOnly() {
     const DWORD pid = FindDesktopExplorerPid();
     std::wstring tv_path;
     if (!IsModuleLoadedInProcess(pid, L"Taskbar.View.dll", &tv_path)) {
-        std::printf("{\"resolved\":false,\"error\":\"Taskbar.View.dll not loaded in desktop explorer\"}\n");
+        WriteCliOutput("{\"resolved\":false,\"error\":\"Taskbar.View.dll not loaded in desktop explorer\"}\n");
         return 1;
     }
     const auto cache_dir = taskbar_group::standalone::ResolveSymbolCacheDirectory();
     if (!cache_dir) {
-        std::printf("{\"resolved\":false,\"error\":\"symbol cache dir unavailable\"}\n");
+        WriteCliOutput("{\"resolved\":false,\"error\":\"symbol cache dir unavailable\"}\n");
         return 1;
     }
     const auto resolved = taskbar_group::standalone::ResolveTaskbarViewSymbols(tv_path, *cache_dir, true);
     if (!resolved) {
-        std::printf("{\"resolved\":false,\"error\":\"symbol resolution failed (fail-closed)\"}\n");
+        WriteCliOutput("{\"resolved\":false,\"error\":\"symbol resolution failed (fail-closed)\"}\n");
         return 1;
     }
-    std::printf("{\"resolved\":true,\"symbolCount\":%zu,\"timestamp\":\"0x%08X\",\"sizeOfImage\":\"0x%08X\",\"pdbGuidAge\":\"%s\"}\n",
+    char buf[384]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"resolved\":true,\"symbolCount\":%zu,\"timestamp\":\"0x%08X\",\"sizeOfImage\":\"0x%08X\",\"pdbGuidAge\":\"%s\"}\n",
         resolved->rvas.size(), resolved->timestamp, resolved->size_of_image, resolved->pdb_guid_age.c_str());
+    if (n > 0) {
+        WriteCliOutput(std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1)))));
+    }
     return 0;
 }
 
@@ -415,29 +450,55 @@ int RunHostLoop(bool once_mode) {
 
 }  // namespace
 
-int wmain(int argc, wchar_t* argv[]) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     EnablePerMonitorDpiAwareness();
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    enum class Action { run_loop, stop, status, resolve_symbols, install_autostart, uninstall_autostart };
+    Action action = Action::run_loop;
     bool once_mode = false;
     for (int i = 1; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--stop") == 0) {
-            SignalExtensionStop(FindDesktopExplorerPid());
-            return 0;
+            action = Action::stop;
+            break;
         }
         if (std::wcscmp(argv[i], L"--status") == 0) {
-            return PrintStatusJson();
+            action = Action::status;
+            break;
         }
         if (std::wcscmp(argv[i], L"--resolve-symbols") == 0) {
-            return RunResolveSymbolsOnly();
+            action = Action::resolve_symbols;
+            break;
         }
         if (std::wcscmp(argv[i], L"--install-autostart") == 0) {
-            return SetAutostart(true) ? 0 : 1;
+            action = Action::install_autostart;
+            break;
         }
         if (std::wcscmp(argv[i], L"--uninstall-autostart") == 0) {
-            return SetAutostart(false) ? 0 : 1;
+            action = Action::uninstall_autostart;
+            break;
         }
         if (std::wcscmp(argv[i], L"--once") == 0) {
             once_mode = true;
         }
     }
-    return RunHostLoop(once_mode);
+    if (argv) {
+        LocalFree(argv);
+    }
+    switch (action) {
+        case Action::stop:
+            SignalExtensionStop(FindDesktopExplorerPid());
+            return 0;
+        case Action::status:
+            return PrintStatusJson();
+        case Action::resolve_symbols:
+            return RunResolveSymbolsOnly();
+        case Action::install_autostart:
+            return SetAutostart(true) ? 0 : 1;
+        case Action::uninstall_autostart:
+            return SetAutostart(false) ? 0 : 1;
+        case Action::run_loop:
+            return RunHostLoop(once_mode);
+    }
+    return 0;
 }

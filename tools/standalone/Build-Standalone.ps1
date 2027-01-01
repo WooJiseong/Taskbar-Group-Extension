@@ -107,9 +107,9 @@ if ($Toolchain -eq 'Clang') {
     & $clang @dllArgs
     if ($LASTEXITCODE -ne 0) { throw "TaskbarGroupExtension.dll build failed ($LASTEXITCODE)" }
 
-    # 3. TaskbarGroupHost.exe
+    # 3. TaskbarGroupHost.exe (windowless GUI subsystem so reboot autostart never opens a console/Terminal window)
     $hostArgs = @(
-        '-std=c++23', '-O2', '-static', '-municode', '-target', 'x86_64-w64-mingw32',
+        '-std=c++23', '-O2', '-static', '-mwindows', '-municode', '-target', 'x86_64-w64-mingw32',
         '-DUNICODE', '-D_UNICODE', '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00',
         '-D__USE_MINGW_ANSI_STDIO=0', '-DNOMINMAX', '-Wl,--strip-all'
     ) + $prefixMaps + @(
@@ -165,7 +165,7 @@ if ($Toolchain -eq 'Clang') {
     if ($LASTEXITCODE -ne 0) { throw "MSVC TaskbarGroupExtension.dll build failed ($LASTEXITCODE)" }
     Remove-Item -LiteralPath (Join-Path $outAbs 'TaskbarGroupExtension.lib'), (Join-Path $outAbs 'TaskbarGroupExtension.exp') -Force -ErrorAction SilentlyContinue
 
-    # 3. TaskbarGroupHost.exe (/MT static CRT, /DEBUG:NONE)
+    # 3. TaskbarGroupHost.exe (/MT static CRT, /SUBSYSTEM:WINDOWS, /DEBUG:NONE)
     $hostObjDir = Join-Path $objDir 'host\'
     New-Item -ItemType Directory -Path $hostObjDir -Force | Out-Null
     $hostArgs = @(
@@ -177,7 +177,7 @@ if ($Toolchain -eq 'Clang') {
         "/I$srcDir", "/I$nativeDir", "/I$jsonInc",
         (Join-Path $standaloneDir 'symbol_resolver.cpp'),
         (Join-Path $standaloneDir 'host_main.cpp'),
-        '/link', '/SUBSYSTEM:CONSOLE', '/DEBUG:NONE', '/OPT:REF', '/OPT:ICF',
+        '/link', '/SUBSYSTEM:WINDOWS', '/DEBUG:NONE', '/OPT:REF', '/OPT:ICF',
         'advapi32.lib', 'ole32.lib', 'shell32.lib', 'user32.lib', 'uuid.lib', 'winhttp.lib'
     )
     & $cl @hostArgs
