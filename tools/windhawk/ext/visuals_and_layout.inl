@@ -1327,6 +1327,19 @@ std::vector<std::string_view> Presentation::CurrentExpandedViews() const {
     return views;
 }
 
+std::string NativeItemSlideKey(const IInspectable& model, std::string_view app_key) {
+    if (!app_key.empty()) {
+        return "A:" + std::string(app_key);
+    }
+    if (model) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "M:%llx",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(get_abi(model))));
+        return std::string(buf);
+    }
+    return {};
+}
+
 bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
     const auto input = BuildPlannerInput();
     auto build_scroll_views = [&]() {
@@ -1409,11 +1422,12 @@ bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
     if (const auto view = repeater.ItemsSourceView()) {
         for (int idx = 0; idx < view.Count(); ++idx) {
             const auto el = repeater.TryGetElement(idx);
+            const auto model = view.GetAt(idx);
             const auto aumid = ExtractAppId(el);
-            if (aumid.empty()) {
+            const std::string key = NativeItemSlideKey(model, aumid);
+            if (key.empty()) {
                 continue;
             }
-            const std::string key = "A:" + aumid;
             if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end()) {
                 it->second += read_tx(el);
             }
@@ -1494,17 +1508,20 @@ bool Presentation::ReplanAndApply(bool allow_fallback_restore, bool animate) {
     for (std::size_t i = 0; i < stock_entries.size() && i < current_layout.native_slots.size(); ++i) {
         const auto& slot = current_layout.native_slots[i];
         const auto& key_raw = stock_entries[i].item.app_key;
-        if (slot.hide || key_raw.empty() || slot.bounds.width <= 0) {
+        if (slot.hide || slot.bounds.width <= 0) {
             continue;
         }
-        const std::string key = "A:" + key_raw;
+        const std::string key = NativeItemSlideKey(stock_entries[i].model, key_raw);
+        if (key.empty()) {
+            continue;
+        }
         next_x[key] = slot.bounds.x;
         if (will_animate) {
             if (const auto it = prev_visual_x.find(key); it != prev_visual_x.end()) {
                 if (std::abs(it->second - slot.bounds.x) >= 1.0f) {
                     start_dx_map[key] = it->second - slot.bounds.x;
                 }
-            } else if (slot.in_expanded_group) {
+            } else if (slot.in_expanded_group && !key_raw.empty()) {
                 if (const auto git = expanded_group_x_by_app_key.find(key_raw);
                     git != expanded_group_x_by_app_key.end()) {
                     start_dx_map[key] = git->second - slot.bounds.x;
@@ -1575,62 +1592,120 @@ void Presentation::SyncNativeGeometryDuringArrange(Size final_size) {
         std::abs(effective.Height - stock_size.Height) > 0.5f;
     const bool scale_changed_now = std::abs(cur_scale - last_rasterization_scale) > 0.01;
 
-    if (drag_controller.Active() && !size_changed_now && !scale_changed_now) {
+    // Detect if apps opened, closed, or reordered in ItemsSourceView synchronously inside
+    // OnArrange so closing apps never leave a ghost slot waiting for refresh_timer.
+    bool collection_changed = (static_cast<std::size_t>(view.Count()) != stock_entries.size());
+    if (!collection_changed) {
+        for (int index = 0; index < view.Count(); ++index) {
+            if (view.GetAt(index) != stock_entries[static_cast<std::size_t>(index)].model) {
+                collection_changed = true;
+                break;
+            }
+        }
+    }
+
+    if (drag_controller.Active() && !size_changed_now && !scale_changed_now && !collection_changed) {
         return;
     }
 
     // original_arrange just arranged every native element to its exact stock slot for the
     // current resolution, DPI scale, taskbar alignment, and strip width. Capture any change
     // synchronously via LayoutInformation::GetLayoutSlot before applying our inline layout.
-    const bool force_capture = size_changed_now || scale_changed_now || stock_resync_needed;
+    const bool force_capture = size_changed_now || scale_changed_now || stock_resync_needed || collection_changed;
     bool slot_geometry_changed = false;
-    for (int index = 0; index < view.Count(); ++index) {
-        const auto element = repeater.TryGetElement(index);
-        const auto fe = element.try_as<FrameworkElement>();
-        if (!fe) {
-            continue;
-        }
-        const auto model = view.GetAt(index);
-        const auto entry_it = std::ranges::find(stock_entries, model, &LiveStockEntry::model);
-        if (entry_it == stock_entries.end()) {
-            continue;
-        }
-        const Rect slot = LayoutInformation::GetLayoutSlot(fe);
-        if (slot.Width <= 0.5f || slot.Height <= 0.5f || slot.X < -1.0f || slot.Y < -1.0f) {
-            continue;
-        }
-        const StripRect fresh{slot.X, slot.Y, slot.Width, slot.Height};
-        const auto slot_index = static_cast<std::size_t>(entry_it - stock_entries.begin());
-        const auto matches_inline_slot = [&](const std::vector<PlannedNativeSlot>& slots) {
-            if (slot_index >= slots.size()) {
-                return false;
+
+    if (collection_changed) {
+        std::vector<LiveStockEntry> next_entries;
+        next_entries.reserve(static_cast<std::size_t>(view.Count()));
+        for (int index = 0; index < view.Count(); ++index) {
+            const auto model = view.GetAt(index);
+            const auto element = repeater.TryGetElement(index);
+            const auto fe = element.try_as<FrameworkElement>();
+            const auto prev = model
+                ? std::ranges::find(stock_entries, model, &LiveStockEntry::model)
+                : stock_entries.end();
+            StripRect fresh{};
+            if (fe) {
+                const Rect slot = LayoutInformation::GetLayoutSlot(fe);
+                if (slot.Width > 0.5f && slot.Height > 0.5f && slot.X >= -1.0f && slot.Y >= -1.0f) {
+                    fresh = {slot.X, slot.Y, slot.Width, slot.Height};
+                }
             }
-            const auto& s = slots[slot_index];
-            if (s.hide) {
-                return false;
+            if (prev != stock_entries.end()) {
+                auto entry = *prev;
+                if (fresh.width > 0.5f && fresh.height > 0.5f) {
+                    entry.item.bounds = fresh;
+                    if (!entry.item.app_key.empty()) {
+                        cached_app_bounds[entry.item.app_key] = fresh;
+                    }
+                }
+                next_entries.push_back(std::move(entry));
+            } else {
+                const auto app_key = ExtractAppId(element);
+                if (fresh.width <= 0.5f || fresh.height <= 0.5f) {
+                    fresh = StockBounds(repeater, fe);
+                }
+                if (!app_key.empty()) {
+                    if (fresh.width > 0.5f && fresh.height > 0.5f) {
+                        cached_app_bounds[app_key] = fresh;
+                    } else if (const auto cached = cached_app_bounds.find(app_key); cached != cached_app_bounds.end()) {
+                        fresh = cached->second;
+                    }
+                }
+                next_entries.push_back({model, StripNativeItem{app_key, fresh, FixedNativeSlot(element), true}});
             }
-            float expected_x = s.bounds.x;
-            if (s.in_expanded_group && entry_it->item.bounds.width > 0) {
-                expected_x = s.bounds.x - (entry_it->item.bounds.width - s.bounds.width) * 0.5f;
-            }
-            return std::abs(expected_x - fresh.x) <= 0.5f &&
-                std::abs(s.bounds.y - fresh.y) <= 0.5f;
-        };
-        if (!force_capture &&
-            (matches_inline_slot(current_layout.native_slots) || matches_inline_slot(last_arranged_slots))) {
-            // Element still holds our own previous or current inline arrange slot (original_arrange skipped it).
-            continue;
         }
-        const auto& prev = entry_it->item.bounds;
-        if (std::abs(prev.x - fresh.x) > 0.5f ||
-            std::abs(prev.y - fresh.y) > 0.5f ||
-            std::abs(prev.width - fresh.width) > 0.5f ||
-            std::abs(prev.height - fresh.height) > 0.5f) {
-            entry_it->item.bounds = fresh;
-            if (!entry_it->item.app_key.empty()) {
-                cached_app_bounds[entry_it->item.app_key] = fresh;
+        stock_entries = std::move(next_entries);
+        slot_geometry_changed = true;
+    } else {
+        for (int index = 0; index < view.Count(); ++index) {
+            const auto element = repeater.TryGetElement(index);
+            const auto fe = element.try_as<FrameworkElement>();
+            if (!fe) {
+                continue;
             }
-            slot_geometry_changed = true;
+            const auto model = view.GetAt(index);
+            const auto entry_it = std::ranges::find(stock_entries, model, &LiveStockEntry::model);
+            if (entry_it == stock_entries.end()) {
+                continue;
+            }
+            const Rect slot = LayoutInformation::GetLayoutSlot(fe);
+            if (slot.Width <= 0.5f || slot.Height <= 0.5f || slot.X < -1.0f || slot.Y < -1.0f) {
+                continue;
+            }
+            const StripRect fresh{slot.X, slot.Y, slot.Width, slot.Height};
+            const auto slot_index = static_cast<std::size_t>(entry_it - stock_entries.begin());
+            const auto matches_inline_slot = [&](const std::vector<PlannedNativeSlot>& slots) {
+                if (slot_index >= slots.size()) {
+                    return false;
+                }
+                const auto& s = slots[slot_index];
+                if (s.hide) {
+                    return false;
+                }
+                float expected_x = s.bounds.x;
+                if (s.in_expanded_group && entry_it->item.bounds.width > 0) {
+                    expected_x = s.bounds.x - (entry_it->item.bounds.width - s.bounds.width) * 0.5f;
+                }
+                return std::abs(expected_x - fresh.x) <= 0.5f &&
+                    std::abs(s.bounds.y - fresh.y) <= 0.5f;
+            };
+            if (!force_capture &&
+                (matches_inline_slot(current_layout.native_slots) || matches_inline_slot(last_arranged_slots))) {
+                // Element still holds our own previous or current inline arrange slot (original_arrange skipped it).
+                continue;
+            }
+            const auto& prev = entry_it->item.bounds;
+            if (std::abs(prev.x - fresh.x) > 0.5f ||
+                std::abs(prev.y - fresh.y) > 0.5f ||
+                std::abs(prev.width - fresh.width) > 0.5f ||
+                std::abs(prev.height - fresh.height) > 0.5f) {
+                entry_it->item.bounds = fresh;
+                if (!entry_it->item.app_key.empty()) {
+                    cached_app_bounds[entry_it->item.app_key] = fresh;
+                }
+                slot_geometry_changed = true;
+            }
         }
     }
 
@@ -1638,7 +1713,7 @@ void Presentation::SyncNativeGeometryDuringArrange(Size final_size) {
         return;
     }
 
-    if (drag_controller.Active() && (size_changed_now || scale_changed_now)) {
+    if (drag_controller.Active() && (size_changed_now || scale_changed_now || collection_changed)) {
         EndDrag(false);
     }
 
@@ -1648,7 +1723,16 @@ void Presentation::SyncNativeGeometryDuringArrange(Size final_size) {
     screen_origin.reset();
 
     if (applied) {
-        ReplanAndApply(true, false);
+        const bool smooth = !size_changed_now && !scale_changed_now;
+        ReplanAndApply(true, smooth);
+        if (collection_changed) {
+            for (const auto& entry : stock_entries) {
+                if (!entry.item.app_key.empty()) {
+                    (void)RequestAppIcon(entry.item.app_key);
+                }
+            }
+            ScheduleStateSync();
+        }
     }
 }
 
@@ -1673,10 +1757,35 @@ void Presentation::ArrangeInline() {
             continue;
         }
         const auto& slot = current_layout.native_slots[slot_index];
-        const bool is_task_button = get_class_name(element) == L"Taskbar.TaskListButton";
-        if (is_task_button) {
-            SuppressNativeLayoutAnimations(element);
-        }
+        // Suppress conflicting native layout animations on ALL repeater children (including Start,
+        // Search, TaskView, and TaskListButton) so centered taskbar re-centering moves every icon
+        // in lockstep, and reset residual Translation before re-arranging.
+        SuppressNativeLayoutAnimations(element);
+        const auto force_arrange = [&](const Rect& target) {
+            const auto fe = element.try_as<FrameworkElement>();
+            if (fe) {
+                const Rect cur = LayoutInformation::GetLayoutSlot(fe);
+                if (std::abs(cur.X - target.X) <= 0.01f && std::abs(cur.Y - target.Y) <= 0.01f &&
+                    std::abs(cur.Width - target.Width) <= 0.01f && std::abs(cur.Height - target.Height) <= 0.01f) {
+                    // Nudge slot by 0.01 DIP so XAML marks Visual.Offset dirty and commits
+                    // the exact final offset after StopAnimation(L"Offset").
+                    element.Arrange({target.X + 0.01f, target.Y, target.Width, target.Height});
+                }
+            }
+            element.Arrange(target);
+            try {
+                if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
+                    const auto off = vis.Offset();
+                    const float margin_left = fe ? static_cast<float>(fe.Margin().Left) : 0.0f;
+                    const float expected_x = target.X + margin_left;
+                    // Only correct horizontal offset if frozen far from target; preserve off.y
+                    // so vertically centered elements (Search pill, Start, etc.) stay aligned.
+                    if (std::abs(off.x - expected_x) > 8.0f) {
+                        vis.Offset({expected_x, off.y, off.z});
+                    }
+                }
+            } catch (...) {}
+        };
         if (slot.hide) {
             const auto size = element.RenderSize();
             element.Opacity(0.0);
@@ -1684,7 +1793,7 @@ void Presentation::ArrangeInline() {
             if (const auto tr = element.RenderTransform().try_as<CompositeTransform>()) {
                 tr.TranslateX(0.0);
             }
-            element.Arrange({-stock_size.Width, -stock_size.Height, size.Width, size.Height});
+            force_arrange({-stock_size.Width, -stock_size.Height, size.Width, size.Height});
         } else if (slot.bounds.width > 0 && slot.bounds.height > 0) {
             if (element != dragged_element && element.Opacity() < 0.99) {
                 element.Opacity(1.0);
@@ -1699,26 +1808,17 @@ void Presentation::ArrangeInline() {
                     ? entry_it->item.bounds.width
                     : slot.bounds.width;
                 const float arrange_x = slot.bounds.x - (native_w - slot.bounds.width) * 0.5f;
-                element.Arrange({arrange_x, slot.bounds.y, native_w, slot.bounds.height});
+                force_arrange({arrange_x, slot.bounds.y, native_w, slot.bounds.height});
                 auto tr = EnsureSlideTransform(element, true);
                 tr.ScaleX(kExpandedMemberWidthScale);
                 tr.ScaleY(kExpandedMemberWidthScale);
             } else {
-                element.Arrange(ToWinrtRect(slot.bounds));
+                force_arrange(ToWinrtRect(slot.bounds));
                 if (const auto tr = element.RenderTransform().try_as<CompositeTransform>()) {
                     tr.ScaleX(1.0);
                     tr.ScaleY(1.0);
                 }
             }
-        }
-        if (is_task_button) {
-            try {
-                if (const auto vis = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element)) {
-                    vis.StopAnimation(L"Offset");
-                    vis.StopAnimation(L"Opacity");
-                    vis.StopAnimation(L"Translation");
-                }
-            } catch (...) {}
         }
     }
     last_arranged_slots = current_layout.native_slots;
@@ -1897,17 +1997,63 @@ void Presentation::RefreshStock() {
         stock_size = current_size;
     }
 
+    bool changed = (static_cast<std::size_t>(view.Count()) != stock_entries.size());
     std::vector<LiveStockEntry> next_entries;
     next_entries.reserve(view.Count());
     for (int index = 0; index < view.Count(); ++index) {
         const auto model = view.GetAt(index);
         const auto prev = std::ranges::find(stock_entries, model, &LiveStockEntry::model);
         if (model && prev != stock_entries.end()) {
-            next_entries.push_back(*prev);
+            if (!changed && static_cast<std::size_t>(prev - stock_entries.begin()) != static_cast<std::size_t>(index)) {
+                changed = true;
+            }
+            auto entry = *prev;
+            if (entry.item.app_key.empty() || entry.item.bounds.width <= 0.5f || entry.item.bounds.height <= 0.5f) {
+                const auto element = repeater.TryGetElement(index);
+                if (entry.item.app_key.empty()) {
+                    const auto app_key = ExtractAppId(element);
+                    if (!app_key.empty()) {
+                        entry.item.app_key = app_key;
+                        changed = true;
+                    }
+                }
+                if (entry.item.bounds.width <= 0.5f || entry.item.bounds.height <= 0.5f) {
+                    const auto fe = element.try_as<FrameworkElement>();
+                    StripRect bounds{};
+                    if (fe) {
+                        const Rect slot = LayoutInformation::GetLayoutSlot(fe);
+                        if (slot.Width > 0.5f && slot.Height > 0.5f && slot.X >= -1.0f && slot.Y >= -1.0f) {
+                            bounds = {slot.X, slot.Y, slot.Width, slot.Height};
+                        }
+                    }
+                    if (bounds.width <= 0.5f || bounds.height <= 0.5f) {
+                        bounds = StockBounds(repeater, fe);
+                    }
+                    if (bounds.width > 0.5f && bounds.height > 0.5f) {
+                        entry.item.bounds = bounds;
+                        if (!entry.item.app_key.empty()) {
+                            cached_app_bounds[entry.item.app_key] = bounds;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            next_entries.push_back(std::move(entry));
         } else {
+            changed = true;
             const auto element = repeater.TryGetElement(index);
+            const auto fe = element.try_as<FrameworkElement>();
             const auto app_key = ExtractAppId(element);
-            auto bounds = StockBounds(repeater, element.try_as<FrameworkElement>());
+            StripRect bounds{};
+            if (fe) {
+                const Rect slot = LayoutInformation::GetLayoutSlot(fe);
+                if (slot.Width > 0.5f && slot.Height > 0.5f && slot.X >= -1.0f && slot.Y >= -1.0f) {
+                    bounds = {slot.X, slot.Y, slot.Width, slot.Height};
+                }
+            }
+            if (bounds.width <= 0.5f || bounds.height <= 0.5f) {
+                bounds = StockBounds(repeater, fe);
+            }
             if (!app_key.empty()) {
                 if (bounds.width > 0 && bounds.height > 0) {
                     cached_app_bounds[app_key] = bounds;
@@ -1924,7 +2070,9 @@ void Presentation::RefreshStock() {
             (void)RequestAppIcon(entry.item.app_key);
         }
     }
-    ReplanAndApply(true);
+    if (changed) {
+        ReplanAndApply(true);
+    }
     ScheduleStateSync();
 }
 
